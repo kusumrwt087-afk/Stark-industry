@@ -38,7 +38,8 @@ def status():
     return {"gemini_keys": len(g), "openrouter_keys": len(o)}
 
 def ask_gemini(api_key, prompt, system_prompt="", temperature=0.7):
-    url = f"https://generativelanguage.googleapis.com/v1/models/gemini-1.5-flash:generateContent?key={api_key}"
+    # Updated to v1beta and gemini-2.5-flash for modern stability
+    url = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key={api_key}"
     contents = []
     if system_prompt:
         contents.append({"role": "user", "parts": [{"text": f"System Instruction:\n{system_prompt}"}]})
