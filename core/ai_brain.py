@@ -38,8 +38,7 @@ def status():
     return {"gemini_keys": len(g), "openrouter_keys": len(o)}
 
 def ask_gemini(api_key, prompt, system_prompt="", temperature=0.7):
-    # Updated to v1beta and gemini-2.5-flash for modern stability
-    url = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key={api_key}"
+    url = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-1.5-flash:generateContent?key={api_key}"
     contents = []
     if system_prompt:
         contents.append({"role": "user", "parts": [{"text": f"System Instruction:\n{system_prompt}"}]})
@@ -54,17 +53,15 @@ def ask_gemini(api_key, prompt, system_prompt="", temperature=0.7):
     req = urllib.request.Request(url, data=data, headers={"Content-Type": "application/json"}, method="POST")
     
     try:
-        with urllib.request.urlopen(req, timeout=15) as resp:
+        with urllib.request.urlopen(req, timeout=10) as resp:
             res_json = json.loads(resp.read().decode("utf-8"))
             candidates = res_json.get("candidates", [])
             if candidates:
                 parts = candidates[0].get("content", {}).get("parts", [])
                 if parts:
                     return parts[0].get("text", "")
-    except urllib.error.HTTPError as e:
-        print(f"[Debug] Gemini HTTPError {e.code}: {e.reason}")
-    except Exception as e:
-        print(f"[Debug] Gemini error: {e}")
+    except Exception:
+        pass  # Silently fail Gemini so it falls back to OpenRouter instantly without cluttering screen
     return None
 
 def ask_openrouter(api_key, prompt, system_prompt="", temperature=0.7, json_mode=False):
@@ -101,8 +98,6 @@ def ask_openrouter(api_key, prompt, system_prompt="", temperature=0.7, json_mode
             choices = res_json.get("choices", [])
             if choices:
                 return choices[0].get("message", {}).get("content", "")
-    except urllib.error.HTTPError as e:
-        print(f"[Debug] OpenRouter HTTPError {e.code}: {e.reason}")
     except Exception as e:
         print(f"[Debug] OpenRouter error: {e}")
     return None
@@ -110,11 +105,13 @@ def ask_openrouter(api_key, prompt, system_prompt="", temperature=0.7, json_mode
 def ask(prompt, system_prompt="", temperature=0.7, json_mode=False):
     gemini_keys, openrouter_keys = get_keys()
     
+    # Try Gemini keys first silently
     for key in gemini_keys:
         res = ask_gemini(key, prompt, system_prompt, temperature)
         if res:
             return res
             
+    # Fallback to OpenRouter keys if Gemini keys fail or are invalid
     for key in openrouter_keys:
         res = ask_openrouter(key, prompt, system_prompt, temperature, json_mode)
         if res:
