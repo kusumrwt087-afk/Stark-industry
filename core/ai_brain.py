@@ -3,10 +3,14 @@ import json
 import urllib.request
 import urllib.error
 
-def load_env(path=".env"):
-    if not os.path.exists(path):
+REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+DEFAULT_ENV_PATH = os.path.join(REPO_ROOT, ".env")
+
+def load_env(path=None):
+    env_path = path if path is not None else DEFAULT_ENV_PATH
+    if not os.path.exists(env_path):
         return
-    with open(path, "r") as f:
+    with open(env_path, "r") as f:
         for line in f:
             line = line.strip()
             if not line or line.startswith("#") or "=" not in line:

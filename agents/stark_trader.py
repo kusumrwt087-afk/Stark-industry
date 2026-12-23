@@ -1,4 +1,5 @@
 import json
+import os
 import sqlite3
 import time
 import threading
@@ -6,7 +7,8 @@ import urllib.request
 from datetime import datetime
 from core import ai_brain
 
-DB_NAME = "stark_memory.db"
+REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+DB_NAME = os.path.join(REPO_ROOT, "stark_memory.db")
 INITIAL_BALANCE = 1000.0
 
 state = {
@@ -24,21 +26,74 @@ _thread = None
 
 def init_db():
     conn = sqlite3.connect(DB_NAME)
-    c = conn.cursor()
-    c.execute('''
-        CREATE TABLE IF NOT EXISTS trades (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            timestamp TEXT,
-            symbol TEXT,
-            action TEXT,
-            price REAL,
-            result TEXT,
-            profit REAL,
-            reason TEXT
+    try:
+        c = conn.cursor()
+        c.execute('''
+            CREATE TABLE IF NOT EXISTS trades (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                timestamp TEXT,
+                symbol TEXT,
+                action TEXT,
+                price REAL,
+                result TEXT,
+                profit REAL,
+                reason TEXT
+            )
+        ''')
+        c.execute('''
+            CREATE TABLE IF NOT EXISTS account (
+                key TEXT PRIMARY KEY,
+                value REAL
+            )
+        ''')
+        c.execute(
+            'INSERT OR IGNORE INTO account (key, value) VALUES (?, ?)',
+            ('balance', INITIAL_BALANCE),
         )
-    ''')
-    conn.commit()
-    conn.close()
+        conn.commit()
+    finally:
+        conn.close()
+
+def load_balance():
+    init_db()
+    conn = sqlite3.connect(DB_NAME)
+    try:
+        c = conn.cursor()
+        c.execute('SELECT value FROM account WHERE key = ?', ('balance',))
+        row = c.fetchone()
+        return float(row[0]) if row else INITIAL_BALANCE
+    finally:
+        conn.close()
+
+def save_balance(balance):
+    init_db()
+    conn = sqlite3.connect(DB_NAME)
+    try:
+        c = conn.cursor()
+        c.execute(
+            'INSERT OR REPLACE INTO account (key, value) VALUES (?, ?)',
+            ('balance', float(balance)),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+def _record_closed_trade(symbol, position, price, result, pnl, entry_reason, new_balance):
+    init_db()
+    conn = sqlite3.connect(DB_NAME)
+    try:
+        c = conn.cursor()
+        c.execute(
+            'INSERT INTO trades (timestamp, symbol, action, price, result, profit, reason) VALUES (?, ?, ?, ?, ?, ?, ?)',
+            (str(datetime.now()), symbol, f"CLOSE_{position}", price, result, pnl, entry_reason),
+        )
+        c.execute(
+            'INSERT OR REPLACE INTO account (key, value) VALUES (?, ?)',
+            ('balance', float(new_balance)),
+        )
+        conn.commit()
+    finally:
+        conn.close()
 
 def get_recent_trades(limit=5):
     init_db()
@@ -136,15 +191,7 @@ def _trading_loop():
                     state["position"] = None
                     state["peak_pnl_pct"] = 0.0
                     state["entry_reason"] = ""
-
-                conn = sqlite3.connect(DB_NAME)
-                c = conn.cursor()
-                c.execute(
-                    'INSERT INTO trades (timestamp, symbol, action, price, result, profit, reason) VALUES (?, ?, ?, ?, ?, ?, ?)',
-                    (str(datetime.now()), symbol, f"CLOSE_{position}", price, result, pnl, entry_reason),
-                )
-                conn.commit()
-                conn.close()
+                    _record_closed_trade(symbol, position, price, result, pnl, entry_reason, new_bal)
                 print(f"\n[{now}] {emoji} CLOSED {position} {symbol} @ ${price:.2f} | {result}: {pnl:+.2f}% | Balance: ${new_bal:.2f}\nStark > ", end="", flush=True)
 
             time.sleep(15)
@@ -204,10 +251,25 @@ def start(symbol="BTCUSDT"):
     sym = symbol.upper()
     if not sym.endswith("USDT"):
         sym += "USDT"
+    with _lock:
+        if state["position"] is not None and state["symbol"] != sym:
+            return (
+                f"Cannot switch from {state['symbol']} to {sym} while a "
+                f"{state['position']} position is open @ ${state['entry_price']:.2f}. "
+                "Wait for it to close before switching coins."
+            )
     price = get_crypto_price(sym)
     if not price:
         return f"Invalid symbol or network error for '{sym}'."
     with _lock:
+        if state["position"] is not None and state["symbol"] != sym:
+            return (
+                f"Cannot switch from {state['symbol']} to {sym} while a "
+                f"{state['position']} position is open @ ${state['entry_price']:.2f}. "
+                "Wait for it to close before switching coins."
+            )
+        if not state["running"] and state["position"] is None:
+            state["balance"] = load_balance()
         state["symbol"] = sym
         state["running"] = True
         state["last_price"] = price
@@ -223,6 +285,8 @@ def stop():
 
 def status():
     with _lock:
+        if not state["running"] and state["position"] is None:
+            state["balance"] = load_balance()
         sym, run, bal, pos, ep, lp = (
             state["symbol"], state["running"], state["balance"],
             state["position"], state["entry_price"], state["last_price"]
