@@ -23,7 +23,6 @@ def get_keys():
     gemini_keys = []
     openrouter_keys = []
     
-    # Check standard and numbered keys
     for k, v in os.environ.items():
         if "GEMINI" in k.upper() and v and len(v) > 10:
             if v not in gemini_keys:
@@ -39,11 +38,11 @@ def status():
     return {"gemini_keys": len(g), "openrouter_keys": len(o)}
 
 def ask_gemini(api_key, prompt, system_prompt="", temperature=0.7):
-    url = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-1.5-flash:generateContent?key={api_key}"
+    url = f"https://generativelanguage.googleapis.com/v1/models/gemini-1.5-flash:generateContent?key={api_key}"
     contents = []
     if system_prompt:
         contents.append({"role": "user", "parts": [{"text": f"System Instruction:\n{system_prompt}"}]})
-        contents.append({"role": "model", "parts": [{"text": "Understood. I am ready."}]})
+        contents.append({"role": "model", "parts": [{"text": "Understood."}]})
     contents.append({"role": "user", "parts": [{"text": prompt}]})
     
     payload = {
@@ -61,8 +60,10 @@ def ask_gemini(api_key, prompt, system_prompt="", temperature=0.7):
                 parts = candidates[0].get("content", {}).get("parts", [])
                 if parts:
                     return parts[0].get("text", "")
+    except urllib.error.HTTPError as e:
+        print(f"[Debug] Gemini HTTPError {e.code}: {e.reason}")
     except Exception as e:
-        print(f"[Debug] Gemini key error: {e}")
+        print(f"[Debug] Gemini error: {e}")
     return None
 
 def ask_openrouter(api_key, prompt, system_prompt="", temperature=0.7, json_mode=False):
@@ -73,7 +74,7 @@ def ask_openrouter(api_key, prompt, system_prompt="", temperature=0.7, json_mode
     messages.append({"role": "user", "content": prompt})
     
     payload = {
-        "model": "google/gemini-flash-1.5",
+        "model": "deepseek/deepseek-chat",
         "messages": messages,
         "temperature": temperature
     }
@@ -99,20 +100,20 @@ def ask_openrouter(api_key, prompt, system_prompt="", temperature=0.7, json_mode
             choices = res_json.get("choices", [])
             if choices:
                 return choices[0].get("message", {}).get("content", "")
+    except urllib.error.HTTPError as e:
+        print(f"[Debug] OpenRouter HTTPError {e.code}: {e.reason}")
     except Exception as e:
-        print(f"[Debug] OpenRouter key error: {e}")
+        print(f"[Debug] OpenRouter error: {e}")
     return None
 
 def ask(prompt, system_prompt="", temperature=0.7, json_mode=False):
     gemini_keys, openrouter_keys = get_keys()
     
-    # 1. Try all Gemini keys first
     for key in gemini_keys:
         res = ask_gemini(key, prompt, system_prompt, temperature)
         if res:
             return res
             
-    # 2. Fallback to OpenRouter keys if Gemini fails/rate-limited
     for key in openrouter_keys:
         res = ask_openrouter(key, prompt, system_prompt, temperature, json_mode)
         if res:
