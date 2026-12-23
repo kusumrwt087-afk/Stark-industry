@@ -2,121 +2,139 @@ import os
 import json
 import urllib.request
 import urllib.error
+from pathlib import Path
 
-REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-DEFAULT_ENV_PATH = os.path.join(REPO_ROOT, ".env")
+DEFAULT_ENV_PATH = Path(__file__).resolve().parent.parent / ".env"
 
-def load_env(path=None):
-    env_path = path if path is not None else DEFAULT_ENV_PATH
-    if not os.path.exists(env_path):
-        return
-    with open(env_path, "r") as f:
-        for line in f:
-            line = line.strip()
-            if not line or line.startswith("#") or "=" not in line:
-                continue
-            k, v = line.split("=", 1)
-            os.environ.setdefault(k.strip(), v.strip().strip('"').strip("'"))
+def load_env(env_path=None):
+    path = Path(env_path) if env_path else DEFAULT_ENV_PATH
+    if path.exists():
+        with open(path, "r", encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if line and not line.startswith("#") and "=" in line:
+                    k, v = line.split("=", 1)
+                    os.environ[k.strip()] = v.strip().strip("'\"")
 
 load_env()
 
-def _collect_keys(prefixes):
-    keys = []
+def get_keys():
+    load_env()
+    gemini_keys = []
+    openrouter_keys = []
+    
+    # Check standard and numbered keys
     for k, v in os.environ.items():
-        if any(k.startswith(p) for p in prefixes) and v and "YOUR_" not in v:
-            if v not in keys:
-                keys.append(v)
-    return keys
-
-GEMINI_KEYS = _collect_keys(["GEMINI_API_KEY", "GEMINI_KEY"])
-OPENROUTER_KEYS = _collect_keys(["OPENROUTER_API_KEY", "OPENROUTER_KEY"])
-
-GEMINI_MODELS = [
-    "gemini-2.5-flash",
-    "gemini-2.0-flash",
-    "gemini-1.5-flash",
-]
-
-OPENROUTER_MODELS = [
-    "google/gemini-2.0-flash-exp:free",
-    "meta-llama/llama-3.3-70b-instruct:free",
-    "deepseek/deepseek-chat-v3-0324:free",
-]
+        if "GEMINI" in k.upper() and v and len(v) > 10:
+            if v not in gemini_keys:
+                gemini_keys.append(v)
+        elif "OPENROUTER" in k.upper() and v and len(v) > 10:
+            if v not in openrouter_keys:
+                openrouter_keys.append(v)
+                
+    return gemini_keys, openrouter_keys
 
 def status():
-    return {
-        "gemini_keys": len(GEMINI_KEYS),
-        "openrouter_keys": len(OPENROUTER_KEYS),
+    g, o = get_keys()
+    return {"gemini_keys": len(g), "openrouter_keys": len(o)}
+
+def ask_gemini(api_key, prompt, system_prompt="", temperature=0.7):
+    url = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-1.5-flash:generateContent?key={api_key}"
+    contents = []
+    if system_prompt:
+        contents.append({"role": "user", "parts": [{"text": f"System Instruction:\n{system_prompt}"}]})
+        contents.append({"role": "model", "parts": [{"text": "Understood. I am ready."}]})
+    contents.append({"role": "user", "parts": [{"text": prompt}]})
+    
+    payload = {
+        "contents": contents,
+        "generationConfig": {"temperature": temperature}
     }
+    data = json.dumps(payload).encode("utf-8")
+    req = urllib.request.Request(url, data=data, headers={"Content-Type": "application/json"}, method="POST")
+    
+    try:
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            res_json = json.loads(resp.read().decode("utf-8"))
+            candidates = res_json.get("candidates", [])
+            if candidates:
+                parts = candidates[0].get("content", {}).get("parts", [])
+                if parts:
+                    return parts[0].get("text", "")
+    except Exception as e:
+        print(f"[Debug] Gemini key error: {e}")
+    return None
 
-def ask(prompt, system_prompt="", temperature=0.3, json_mode=False):
-    full_prompt = f"{system_prompt}\n\n{prompt}".strip() if system_prompt else prompt
-
-    # 1. Try Gemini Keys + Models
-    for key in GEMINI_KEYS:
-        for model in GEMINI_MODELS:
-            url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={key}"
-            cfg = {"temperature": temperature}
-            if json_mode:
-                cfg["responseMimeType"] = "application/json"
-            payload = {
-                "contents": [{"parts": [{"text": full_prompt}]}],
-                "generationConfig": cfg,
-            }
-            try:
-                req = urllib.request.Request(
-                    url,
-                    data=json.dumps(payload).encode("utf-8"),
-                    headers={"Content-Type": "application/json"},
-                )
-                with urllib.request.urlopen(req, timeout=15) as resp:
-                    res = json.loads(resp.read().decode())
-                    return res["candidates"][0]["content"]["parts"][0]["text"]
-            except Exception:
-                continue
-
-    # 2. Fallback to OpenRouter Keys + Models
+def ask_openrouter(api_key, prompt, system_prompt="", temperature=0.7, json_mode=False):
+    url = "https://openrouter.ai/api/v1/chat/completions"
     messages = []
     if system_prompt:
         messages.append({"role": "system", "content": system_prompt})
     messages.append({"role": "user", "content": prompt})
+    
+    payload = {
+        "model": "google/gemini-flash-1.5",
+        "messages": messages,
+        "temperature": temperature
+    }
+    if json_mode:
+        payload["response_format"] = {"type": "json_object"}
+        
+    data = json.dumps(payload).encode("utf-8")
+    req = urllib.request.Request(
+        url, 
+        data=data, 
+        headers={
+            "Content-Type": "application/json",
+            "Authorization": f"Bearer {api_key}",
+            "HTTP-Referer": "https://github.com/kusumrwt087-afk/Stark-industry",
+            "X-Title": "Stark Industry"
+        }, 
+        method="POST"
+    )
+    
+    try:
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            res_json = json.loads(resp.read().decode("utf-8"))
+            choices = res_json.get("choices", [])
+            if choices:
+                return choices[0].get("message", {}).get("content", "")
+    except Exception as e:
+        print(f"[Debug] OpenRouter key error: {e}")
+    return None
 
-    for key in OPENROUTER_KEYS:
-        for model in OPENROUTER_MODELS:
-            url = "https://openrouter.ai/api/v1/chat/completions"
-            payload = {
-                "model": model,
-                "messages": messages,
-                "temperature": temperature,
-            }
-            try:
-                req = urllib.request.Request(
-                    url,
-                    data=json.dumps(payload).encode("utf-8"),
-                    headers={
-                        "Content-Type": "application/json",
-                        "Authorization": f"Bearer {key}",
-                        "HTTP-Referer": "https://github.com/stark-industry",
-                        "X-Title": "Stark Agent",
-                    },
-                )
-                with urllib.request.urlopen(req, timeout=20) as resp:
-                    res = json.loads(resp.read().decode())
-                    return res["choices"][0]["message"]["content"]
-            except Exception:
-                continue
-
+def ask(prompt, system_prompt="", temperature=0.7, json_mode=False):
+    gemini_keys, openrouter_keys = get_keys()
+    
+    # 1. Try all Gemini keys first
+    for key in gemini_keys:
+        res = ask_gemini(key, prompt, system_prompt, temperature)
+        if res:
+            return res
+            
+    # 2. Fallback to OpenRouter keys if Gemini fails/rate-limited
+    for key in openrouter_keys:
+        res = ask_openrouter(key, prompt, system_prompt, temperature, json_mode)
+        if res:
+            return res
+            
     return None
 
 def parse_json(text):
     if not text:
-        return None
-    text = text.strip()
-    if "```" in text:
-        s, e = text.find("{"), text.rfind("}") + 1
-        if s != -1 and e > s:
-            text = text[s:e]
+        return {}
+    cleaned = text.strip()
+    if "```json" in cleaned:
+        try:
+            cleaned = cleaned.split("```json")[1].split("```")[0].strip()
+        except Exception:
+            pass
+    elif "```" in cleaned:
+        try:
+            cleaned = cleaned.split("```")[1].split("```")[0].strip()
+        except Exception:
+            pass
     try:
-        return json.loads(text)
+        return json.loads(cleaned)
     except Exception:
-        return None
+        return {}
