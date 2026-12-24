@@ -420,6 +420,7 @@ def test_keys(timeout=15):
     for label, key in GEMINI_KEY_ENTRIES:
         last_err = None
         ok_model = None
+        t0 = time.perf_counter()
         for model in GEMINI_MODELS:
             try:
                 text = _call_gemini(key, model, probe_prompt, timeout=timeout)
@@ -433,6 +434,7 @@ def test_keys(timeout=15):
                 last_err = err
                 if err["kind"] == "invalid_key":
                     break
+        latency_ms = round((time.perf_counter() - t0) * 1000, 1)
 
         if ok_model:
             results.append({
@@ -444,6 +446,7 @@ def test_keys(timeout=15):
                 "status_code": 200,
                 "error_kind": None,
                 "message": "Working",
+                "latency_ms": latency_ms,
             })
         else:
             err = last_err or {"code": None, "kind": "unknown", "message": "No models configured"}
@@ -456,11 +459,13 @@ def test_keys(timeout=15):
                 "status_code": err.get("code"),
                 "error_kind": err.get("kind"),
                 "message": err.get("message", ""),
+                "latency_ms": latency_ms,
             })
 
     for label, key in OPENROUTER_KEY_ENTRIES:
         last_err = None
         ok_model = None
+        t0 = time.perf_counter()
         for model in OPENROUTER_MODELS:
             try:
                 text = _call_openrouter(key, model, probe_prompt, temperature=0.0, timeout=timeout)
@@ -474,6 +479,7 @@ def test_keys(timeout=15):
                 last_err = err
                 if err["kind"] == "invalid_key":
                     break
+        latency_ms = round((time.perf_counter() - t0) * 1000, 1)
 
         if ok_model:
             results.append({
@@ -485,6 +491,7 @@ def test_keys(timeout=15):
                 "status_code": 200,
                 "error_kind": None,
                 "message": "Working",
+                "latency_ms": latency_ms,
             })
         else:
             err = last_err or {"code": None, "kind": "unknown", "message": "No models configured"}
@@ -497,6 +504,7 @@ def test_keys(timeout=15):
                 "status_code": err.get("code"),
                 "error_kind": err.get("kind"),
                 "message": err.get("message", ""),
+                "latency_ms": latency_ms,
             })
 
     return results

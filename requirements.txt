@@ -1,5 +1,4 @@
-# Stark Industry uses only the Python standard library — no external pip packages are required!
-# Modules used: os, json, re, sqlite3, time, threading, urllib, datetime
-#
-# Minimum recommended version: Python 3.8+
-# Keeping this file so `pip install -r requirements.txt` succeeds cleanly in setup scripts/CI.
+# Stark Industry v1.2 dependencies
+# CLI (`stark_agent.py`) uses only the Python standard library.
+# Web Dashboard (`web_server.py`) uses Flask (lightweight & Termux-friendly).
+flask>=3.0.0

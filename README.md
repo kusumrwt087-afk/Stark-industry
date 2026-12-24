@@ -20,6 +20,13 @@ Multi-agent AI CLI assistant powered by **Gemini** and **OpenRouter** with autom
 ```text
 Stark-industry/
 ├── stark_agent.py          # Interactive CLI entry point + Auto-Router
+├── web_server.py           # Lightweight Flask web dashboard server (0.0.0.0:5000)
+├── dashboard/
+│   ├── templates/
+│   │   └── index.html      # Single-page Command Center UI (desktop & mobile/Termux)
+│   └── static/
+│       ├── styles.css      # Obsidian glassmorphism theme & responsive layouts
+│       └── app.js          # SSE/polling client, equity chart, chat console & controls
 ├── core/
 │   ├── __init__.py
 │   └── ai_brain.py         # Repo-root .env loader, active models, cooldown rotation & key diagnostics
@@ -28,7 +35,7 @@ Stark-industry/
 │   ├── stark_coder.py      # Software engineering specialist
 │   ├── stark_publisher.py  # Documentation & publishing specialist
 │   └── stark_trader.py     # Paper crypto trader (AI + EMA/RSI fallback, full SQLite persistence)
-├── requirements.txt        # Stdlib-only note (no external packages required)
+├── requirements.txt        # Flask >= 3.0.0 (CLI remains pure stdlib)
 ├── .gitignore              # Ignores .env, *.db, __pycache__/, *.pyc
 └── README.md
 ```
@@ -38,7 +45,7 @@ Stark-industry/
 ## Setup
 
 ### Prerequisites
-- **Python 3.8+** (no third-party packages required — built purely on the Python standard library)
+- **Python 3.8+** (`stark_agent.py` CLI uses only the Python standard library; `web_server.py` dashboard uses `flask>=3.0.0`)
 - At least one **Gemini** or **OpenRouter** API key
 
 ### 1. Clone the repository
@@ -125,6 +132,25 @@ All explicit commands **bypass the Auto-Router** for instant dispatch and fewer 
 | `clear` | Clear short conversation memory (`reset` alias) |
 | `help` | Show available commands and examples |
 | `exit` / `quit` | Exit Stark Agent |
+
+---
+
+## Web Dashboard (Desktop & Mobile / Termux)
+
+Stark Industry v1.2 includes a sleek, real-time Flask command center with **no Node/npm build step**:
+
+```bash
+pip install -r requirements.txt
+python3 web_server.py
+```
+
+Open **`http://localhost:5000`** in your browser (or `http://<your-device-ip>:5000` on your local network). Override the port via the `PORT` environment variable (e.g., `PORT=8080 python3 web_server.py`).
+
+Dashboard views:
+- **Command Center** — Live KPI banner (balance, total P&L, win rate, trades), interactive HiDPI equity curve chart, open position card with TP/SL/Trail progress bar, and quick controls (Start/Pause, switch coin, key check, reset memory).
+- **Live Terminal** — Real-time Binance 1m/15m indicators, sortable/filterable SQLite trade history, and color-coded `AI` / `TECH_FALLBACK` event feed.
+- **AI Console** — Interactive chat wired to `core/ai_brain.py` and the Auto-Router with route badges, quick prompt chips, Markdown + copyable code blocks, and Clear Memory.
+- **Keys Health** — One-click `ai_brain.test_keys()` probe showing masked keys, active model, latency (`ms`), error category, and fallback chains (raw API keys are **never** exposed to the browser).
 
 ---
 

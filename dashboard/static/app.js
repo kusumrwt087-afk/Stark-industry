@@ -1,0 +1,1080 @@
+(() => {
+  "use strict";
+
+  const VIEW_META = {
+    overview: {
+      title: "Command Center",
+      sub: "Autonomous multi-agent telemetry & live paper trading",
+    },
+    terminal: {
+      title: "Live Trading Terminal",
+      sub: "Market indicators, execution history & real-time signal feed",
+    },
+    chat: {
+      title: "Stark AI Console",
+      sub: "Natural-language Auto-Router connected to Coder, Publisher, Trader & Diagnostics",
+    },
+    keys: {
+      title: "Keys Health & Diagnostics",
+      sub: "Masked API key health probes, fallback chains & runtime security",
+    },
+  };
+
+  const state = {
+    view: "overview",
+    status: null,
+    trades: [],
+    sortKey: "timestamp",
+    sortDir: "desc",
+    eventFilter: "ALL",
+    selectedCoin: "BTCUSDT",
+    lastChartPoints: [],
+    chartHoverIdx: -1,
+    evtSource: null,
+    pollTimer: null,
+    chatLoaded: false,
+    keysLoaded: false,
+    indicatorsLoaded: false,
+  };
+
+  const $ = (id) => document.getElementById(id);
+
+  function escHtml(str) {
+    return String(str ?? "")
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;")
+      .replace(/'/g, "&#39;");
+  }
+
+  function fmtPrice(v) {
+    const n = Number(v);
+    if (!Number.isFinite(n) || n === 0) return "$0.00";
+    if (n >= 100) return "$" + n.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+    if (n >= 1) return "$" + n.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 4 });
+    return "$" + n.toFixed(6);
+  }
+
+  function fmtUsd(v, signed = false) {
+    const n = Number(v) || 0;
+    const abs = Math.abs(n).toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+    if (signed) return (n >= 0 ? "+$" : "-$") + abs;
+    return (n < 0 ? "-$" : "$") + abs;
+  }
+
+  function fmtPct(v) {
+    const n = Number(v) || 0;
+    return (n >= 0 ? "+" : "") + n.toFixed(2) + "%";
+  }
+
+  function toast(msg, type = "info") {
+    const stack = $("toastStack");
+    if (!stack) return;
+    const el = document.createElement("div");
+    el.className = `toast ${type}`;
+    el.textContent = msg;
+    stack.appendChild(el);
+    setTimeout(() => {
+      el.style.opacity = "0";
+      el.style.transform = "translateY(8px)";
+      el.style.transition = "all 0.2s ease";
+      setTimeout(() => el.remove(), 220);
+    }, 3400);
+  }
+
+  async function apiJson(url, opts = {}) {
+    const res = await fetch(url, {
+      headers: { "Content-Type": "application/json", ...(opts.headers || {}) },
+      ...opts,
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok && data.ok === undefined) {
+      throw new Error(data.error || data.message || `HTTP ${res.status}`);
+    }
+    return { ok: res.ok, status: res.status, data };
+  }
+
+  /* ================= Navigation ================= */
+  function switchView(view) {
+    if (!VIEW_META[view]) return;
+    state.view = view;
+    document.querySelectorAll(".view").forEach((el) => {
+      el.classList.toggle("active", el.id === `view-${view}`);
+    });
+    document.querySelectorAll(".nav-item, .bottom-nav-item").forEach((btn) => {
+      btn.classList.toggle("active", btn.dataset.view === view);
+    });
+    $("viewHeading").textContent = VIEW_META[view].title;
+    $("viewSubtitle").textContent = VIEW_META[view].sub;
+
+    if (view === "overview") {
+      requestAnimationFrame(() => drawEquityChart());
+    } else if (view === "terminal") {
+      loadTrades();
+      if (!state.indicatorsLoaded) loadIndicators(false);
+    } else if (view === "chat") {
+      if (!state.chatLoaded) loadChatHistory();
+      setTimeout(() => $("chatInput")?.focus(), 80);
+    } else if (view === "keys") {
+      loadKeysStatus();
+    }
+  }
+
+  /* ================= Connection / Real-Time ================= */
+  function setConnState(mode) {
+    const dot = $("connDot");
+    const label = $("connLabel");
+    const mDot = $("mobileConnDot");
+    const mPill = $("mobileConnPill");
+    const map = {
+      live: { cls: "status-dot dot-live", text: "LIVE SSE" },
+      poll: { cls: "status-dot dot-poll", text: "POLLING" },
+      off: { cls: "status-dot dot-off", text: "OFFLINE" },
+    };
+    const cfg = map[mode] || map.off;
+    dot.className = cfg.cls;
+    label.textContent = cfg.text;
+    mDot.className = cfg.cls;
+    mPill.lastChild.textContent = mode === "live" ? "LIVE" : mode === "poll" ? "SYNC" : "OFF";
+  }
+
+  function startRealtime() {
+    fetchStatus();
+    if (window.EventSource) {
+      try {
+        const es = new EventSource("/api/stream");
+        state.evtSource = es;
+        es.onopen = () => {
+          setConnState("live");
+          if (state.pollTimer) {
+            clearInterval(state.pollTimer);
+            state.pollTimer = null;
+          }
+        };
+        es.onmessage = (evt) => {
+          try {
+            const payload = JSON.parse(evt.data);
+            applyStatus(payload);
+          } catch (_) { /* ignore malformed frame */ }
+        };
+        es.onerror = () => {
+          setConnState("poll");
+          es.close();
+          state.evtSource = null;
+          startPollingFallback();
+        };
+        return;
+      } catch (_) {
+        // Fallback below
+      }
+    }
+    startPollingFallback();
+  }
+
+  function startPollingFallback() {
+    if (state.pollTimer) return;
+    setConnState("poll");
+    state.pollTimer = setInterval(fetchStatus, 3000);
+  }
+
+  async function fetchStatus() {
+    try {
+      const { data } = await apiJson("/api/status");
+      applyStatus(data);
+    } catch (_) {
+      setConnState("off");
+    }
+  }
+
+  /* ================= Status Rendering ================= */
+  function applyStatus(data) {
+    if (!data || !data.trader) return;
+    state.status = data;
+    const t = data.trader;
+    const ai = data.ai || {};
+    const stats = data.stats || {};
+
+    $("serverClock").textContent = data.server_time || "--:--:--";
+    $("bannerKeys").textContent = `G: ${ai.gemini_ready ?? 0}/${ai.gemini_keys ?? 0} • OR: ${ai.openrouter_ready ?? 0}/${ai.openrouter_keys ?? 0}`;
+    $("bannerSymbol").textContent = t.symbol;
+    $("bannerPrice").textContent = fmtPrice(t.last_price);
+
+    const running = !!t.running;
+    const modeText = running ? "RUNNING" : "PAUSED";
+    const chipCls = running ? "state-chip chip-running" : "state-chip chip-paused";
+    ["bannerTraderMode", "sidebarTraderState", "mobileTraderState"].forEach((id) => {
+      const el = $(id);
+      if (el) {
+        el.textContent = modeText;
+        el.className = chipCls;
+      }
+    });
+    $("bannerToggleTraderText").textContent = running ? "Pause Trader" : "Start Trader";
+    $("bannerToggleTraderBtn").className = running ? "btn btn-secondary" : "btn btn-primary";
+
+    state.selectedCoin = t.symbol;
+    document.querySelectorAll(".coin-pill").forEach((pill) => {
+      pill.classList.toggle("active", pill.dataset.coin === t.symbol);
+    });
+
+    // Chat nav badge
+    const cCount = Number(data.chat_count || 0);
+    const navBadge = $("navChatCount");
+    if (cCount > 0) {
+      navBadge.hidden = false;
+      navBadge.textContent = String(Math.ceil(cCount / 2));
+    } else {
+      navBadge.hidden = true;
+    }
+
+    // KPIs
+    $("kpiBalance").textContent = fmtUsd(t.balance);
+    $("kpiBalanceSub").textContent = `Initial: ${fmtUsd(t.initial_balance)}`;
+
+    const pnlUsdEl = $("kpiPnlUsd");
+    pnlUsdEl.textContent = fmtUsd(t.total_pnl_usd, true);
+    pnlUsdEl.className = `kpi-value mono ${t.total_pnl_usd > 0 ? "text-emerald" : t.total_pnl_usd < 0 ? "text-rose" : ""}`;
+
+    const pnlBadge = $("kpiPnlPctBadge");
+    pnlBadge.textContent = fmtPct(t.total_pnl_pct);
+    pnlBadge.style.color = t.total_pnl_pct > 0 ? "var(--emerald)" : t.total_pnl_pct < 0 ? "var(--rose)" : "var(--text-dim)";
+    pnlBadge.style.background = t.total_pnl_pct > 0 ? "var(--emerald-soft)" : t.total_pnl_pct < 0 ? "var(--rose-soft)" : "rgba(148,163,184,0.1)";
+
+    $("kpiPnlSub").textContent = `Strategy: ${t.strategy_mode || "IDLE"}${t.last_check_time ? " • " + t.last_check_time : ""}`;
+    $("kpiWinRate").textContent = `${(stats.win_rate || 0).toFixed(1)}%`;
+    $("kpiWinLoss").textContent = `${stats.wins || 0}W / ${stats.losses || 0}L`;
+    $("kpiWinBar").style.width = `${Math.max(0, Math.min(100, stats.win_rate || 0))}%`;
+    $("kpiTotalTrades").textContent = String(stats.total_trades || 0);
+    $("kpiBestWorst").textContent = stats.total_trades
+      ? `Best: ${fmtPct(stats.best_trade_pct)} • Worst: ${fmtPct(stats.worst_trade_pct)}`
+      : "Best: -- • Worst: --";
+
+    // Chart
+    const curve = data.equity_curve || [];
+    state.lastChartPoints = curve;
+    const latestBal = curve.length ? curve[curve.length - 1].balance : t.balance;
+    $("chartSummary").textContent = `Current ${fmtUsd(latestBal)}`;
+    $("chartEmpty").hidden = curve.length > 1;
+    if (state.view === "overview") drawEquityChart();
+
+    // Open Position
+    renderOpenPosition(t);
+
+    // Events Feed
+    renderEvents(data.events || []);
+
+    // System metadata (Keys tab)
+    if (data.system) {
+      $("sysPython").textContent = data.system.python;
+      $("sysPlatform").textContent = data.system.platform;
+      $("sysDb").textContent = `${data.system.db_name} (${data.system.db_exists ? "READY" : "NEW"})`;
+      $("sysPort").textContent = String(data.system.port);
+    }
+
+    // Refresh trades table automatically if trade count changed while viewing terminal
+    if (state.view === "terminal" && state.trades.length !== (stats.total_trades || 0)) {
+      loadTrades();
+    }
+  }
+
+  function renderOpenPosition(trader) {
+    const pos = trader.open_position;
+    const emptyEl = $("posEmptyState");
+    const activeEl = $("posActiveContent");
+    const badge = $("posSideBadge");
+
+    if (!pos) {
+      emptyEl.hidden = false;
+      activeEl.hidden = true;
+      badge.textContent = "FLAT";
+      badge.className = "state-chip chip-idle";
+      $("posLastDecision").textContent = `Last check: ${trader.last_decision || "None yet"}`;
+      return;
+    }
+
+    emptyEl.hidden = true;
+    activeEl.hidden = false;
+    badge.textContent = pos.side;
+    badge.className = `state-chip ${pos.side === "LONG" ? "chip-long" : "chip-short"}`;
+
+    $("posSymbol").textContent = pos.symbol;
+    $("posStrategy").textContent = pos.strategy || "AI";
+    const posColor = pos.unrealized_pnl_pct > 0 ? "text-emerald" : pos.unrealized_pnl_pct < 0 ? "text-rose" : "";
+    $("posUpnlUsd").textContent = fmtUsd(pos.unrealized_pnl_usd, true);
+    $("posUpnlUsd").className = `pos-upnl mono ${posColor}`;
+    $("posUpnlPct").textContent = fmtPct(pos.unrealized_pnl_pct);
+    $("posUpnlPct").className = `pos-upnl-pct mono ${posColor}`;
+
+    $("posEntry").textContent = fmtPrice(pos.entry_price);
+    $("posCurrent").textContent = fmtPrice(pos.current_price);
+    $("posPeak").textContent = fmtPct(pos.peak_pnl_pct);
+    $("posOpened").textContent = (pos.opened_at || "--").slice(11, 19) || "--";
+
+    $("posSlLabel").textContent = `SL ${fmtPct(pos.sl_pct)}`;
+    $("posTrailLabel").textContent = `TRAIL ${fmtPct(pos.trailing_activate_pct)}`;
+    $("posTpLabel").textContent = `TP ${fmtPct(pos.tp_pct)}`;
+    $("posProgressFill").style.width = `${pos.progress_pct}%`;
+    $("posEntryMarker").style.left = `${pos.entry_marker_pct}%`;
+    $("posTrailMarker").style.left = `${pos.trail_marker_pct}%`;
+    $("posPricePin").style.left = `${pos.progress_pct}%`;
+    $("posReason").textContent = pos.entry_reason || "—";
+  }
+
+  /* ================= Equity Curve Canvas Chart ================= */
+  function drawEquityChart() {
+    const canvas = $("equityCanvas");
+    const wrap = $("equityChartWrap");
+    if (!canvas || !wrap) return;
+    const rect = wrap.getBoundingClientRect();
+    if (rect.width < 40 || rect.height < 40) return;
+
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    canvas.width = Math.round(rect.width * dpr);
+    canvas.height = Math.round(rect.height * dpr);
+    const ctx = canvas.getContext("2d");
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+
+    const w = rect.width;
+    const h = rect.height;
+    ctx.clearRect(0, 0, w, h);
+
+    const pts = state.lastChartPoints.length
+      ? state.lastChartPoints
+      : [{ trade_num: 0, balance: 1000, pnl_pct: 0, timestamp: "Start", symbol: "-" }];
+
+    const pad = { top: 22, right: 20, bottom: 28, left: 64 };
+    const cw = Math.max(10, w - pad.left - pad.right);
+    const ch = Math.max(10, h - pad.top - pad.bottom);
+
+    const vals = pts.map((p) => Number(p.balance) || 0);
+    const base = vals[0];
+    let minV = Math.min(...vals, base);
+    let maxV = Math.max(...vals, base);
+    const spread = maxV - minV;
+    if (spread < 1) {
+      minV -= 10;
+      maxV += 10;
+    } else {
+      minV -= spread * 0.16;
+      maxV += spread * 0.16;
+    }
+
+    const xOf = (i) => (pts.length <= 1 ? pad.left + cw / 2 : pad.left + (i / (pts.length - 1)) * cw);
+    const yOf = (v) => pad.top + ((maxV - v) / (maxV - minV)) * ch;
+
+    // Horizontal grid & Y labels
+    ctx.font = '500 10.5px "JetBrains Mono", monospace';
+    ctx.textAlign = "right";
+    ctx.textBaseline = "middle";
+    const ticks = 4;
+    for (let i = 0; i <= ticks; i++) {
+      const val = minV + ((maxV - minV) * (ticks - i)) / ticks;
+      const y = pad.top + (ch * i) / ticks;
+      ctx.strokeStyle = "rgba(148, 163, 184, 0.09)";
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.moveTo(pad.left, y);
+      ctx.lineTo(w - pad.right, y);
+      ctx.stroke();
+      ctx.fillStyle = "#64748b";
+      ctx.fillText("$" + val.toFixed(0), pad.left - 8, y);
+    }
+
+    // Baseline dashed line
+    const baseY = yOf(base);
+    ctx.save();
+    ctx.setLineDash([5, 5]);
+    ctx.strokeStyle = "rgba(148, 163, 184, 0.35)";
+    ctx.beginPath();
+    ctx.moveTo(pad.left, baseY);
+    ctx.lineTo(w - pad.right, baseY);
+    ctx.stroke();
+    ctx.restore();
+
+    const lastVal = vals[vals.length - 1];
+    const isUp = lastVal >= base;
+    const strokeCol = isUp ? "#22d3ee" : "#f43f5e";
+    const gradTop = isUp ? "rgba(34, 211, 238, 0.28)" : "rgba(244, 63, 94, 0.25)";
+
+    // Single baseline point case
+    if (pts.length === 1) {
+      ctx.strokeStyle = "rgba(34, 211, 238, 0.5)";
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.moveTo(pad.left, baseY);
+      ctx.lineTo(w - pad.right, baseY);
+      ctx.stroke();
+      ctx.fillStyle = "#22d3ee";
+      ctx.beginPath();
+      ctx.arc(xOf(0), baseY, 4.5, 0, Math.PI * 2);
+      ctx.fill();
+      return;
+    }
+
+    // Area fill
+    const grad = ctx.createLinearGradient(0, pad.top, 0, h - pad.bottom);
+    grad.addColorStop(0, gradTop);
+    grad.addColorStop(1, "rgba(6, 10, 18, 0)");
+    ctx.beginPath();
+    pts.forEach((p, i) => {
+      const x = xOf(i);
+      const y = yOf(p.balance);
+      if (i === 0) ctx.moveTo(x, y);
+      else ctx.lineTo(x, y);
+    });
+    ctx.lineTo(xOf(pts.length - 1), h - pad.bottom);
+    ctx.lineTo(xOf(0), h - pad.bottom);
+    ctx.closePath();
+    ctx.fillStyle = grad;
+    ctx.fill();
+
+    // Line stroke
+    ctx.beginPath();
+    pts.forEach((p, i) => {
+      const x = xOf(i);
+      const y = yOf(p.balance);
+      if (i === 0) ctx.moveTo(x, y);
+      else ctx.lineTo(x, y);
+    });
+    ctx.strokeStyle = strokeCol;
+    ctx.lineWidth = 2.2;
+    ctx.lineJoin = "round";
+    ctx.lineCap = "round";
+    ctx.stroke();
+
+    // Points (if manageable count)
+    if (pts.length <= 45) {
+      pts.forEach((p, i) => {
+        const x = xOf(i);
+        const y = yOf(p.balance);
+        ctx.fillStyle = i === state.chartHoverIdx ? "#ffffff" : strokeCol;
+        ctx.beginPath();
+        ctx.arc(x, y, i === state.chartHoverIdx ? 5 : 2.8, 0, Math.PI * 2);
+        ctx.fill();
+      });
+    }
+
+    // X-axis labels
+    ctx.fillStyle = "#64748b";
+    ctx.textAlign = "left";
+    ctx.textBaseline = "top";
+    ctx.fillText("Start", pad.left, h - pad.bottom + 8);
+    ctx.textAlign = "right";
+    ctx.fillText(`Trade #${pts[pts.length - 1].trade_num}`, w - pad.right, h - pad.bottom + 8);
+
+    // Hover crosshair
+    if (state.chartHoverIdx >= 0 && state.chartHoverIdx < pts.length) {
+      const hx = xOf(state.chartHoverIdx);
+      const hy = yOf(pts[state.chartHoverIdx].balance);
+      ctx.save();
+      ctx.strokeStyle = "rgba(56, 189, 248, 0.35)";
+      ctx.setLineDash([3, 3]);
+      ctx.beginPath();
+      ctx.moveTo(hx, pad.top);
+      ctx.lineTo(hx, h - pad.bottom);
+      ctx.stroke();
+      ctx.restore();
+      ctx.fillStyle = "#ffffff";
+      ctx.beginPath();
+      ctx.arc(hx, hy, 5, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.strokeStyle = strokeCol;
+      ctx.lineWidth = 2;
+      ctx.stroke();
+    }
+  }
+
+  function setupChartHover() {
+    const canvas = $("equityCanvas");
+    const tooltip = $("chartTooltip");
+    if (!canvas || !tooltip) return;
+
+    canvas.addEventListener("mousemove", (e) => {
+      const pts = state.lastChartPoints;
+      if (!pts.length) return;
+      const rect = canvas.getBoundingClientRect();
+      const padLeft = 64;
+      const padRight = 20;
+      const relX = e.clientX - rect.left - padLeft;
+      const cw = Math.max(10, rect.width - padLeft - padRight);
+      const ratio = Math.max(0, Math.min(1, relX / cw));
+      const idx = pts.length <= 1 ? 0 : Math.round(ratio * (pts.length - 1));
+      state.chartHoverIdx = idx;
+      drawEquityChart();
+
+      const p = pts[idx];
+      tooltip.hidden = false;
+      const pnlLine = p.trade_num === 0
+        ? "Initial Balance"
+        : `${escHtml(p.symbol)} • ${fmtPct(p.pnl_pct)} (${fmtUsd(p.pnl_usd, true)})`;
+      tooltip.innerHTML = `<strong>${p.trade_num === 0 ? "Start" : `Trade #${p.trade_num}`}</strong><br>${fmtUsd(p.balance)}<br><span style="color:${p.pnl_pct > 0 ? "#10b981" : p.pnl_pct < 0 ? "#f43f5e" : "#94a3b8"}">${pnlLine}</span>`;
+
+      const tx = Math.min(rect.width - 170, Math.max(10, e.clientX - rect.left + 12));
+      const ty = Math.max(10, e.clientY - rect.top - 58);
+      tooltip.style.left = tx + "px";
+      tooltip.style.top = ty + "px";
+    });
+
+    canvas.addEventListener("mouseleave", () => {
+      state.chartHoverIdx = -1;
+      tooltip.hidden = true;
+      drawEquityChart();
+    });
+
+    if (window.ResizeObserver) {
+      new ResizeObserver(() => {
+        if (state.view === "overview") drawEquityChart();
+      }).observe($("equityChartWrap"));
+    }
+  }
+
+  /* ================= Events Feed ================= */
+  function renderEvents(events) {
+    const feed = $("eventFeed");
+    if (!feed) return;
+    const filter = state.eventFilter;
+    const list = events.filter((ev) => {
+      if (filter === "ALL") return true;
+      if (filter === "EXIT") return ["TP", "SL", "TRAIL"].includes(ev.tag);
+      return ev.tag === filter;
+    });
+
+    if (!list.length) {
+      feed.innerHTML = '<div class="empty-feed">No matching events yet.</div>';
+      return;
+    }
+
+    feed.innerHTML = list
+      .map(
+        (ev) => `
+      <div class="event-item ev-${escHtml(ev.level)}">
+        <div class="event-meta">
+          <span class="event-ts">${escHtml(ev.time || "--:--:--")}</span>
+          <span class="ev-badge b-${escHtml(ev.tag)}">${escHtml(ev.tag)}</span>
+        </div>
+        <div class="event-text">${escHtml(ev.text)}</div>
+      </div>`
+      )
+      .join("");
+  }
+
+  /* ================= Trader Actions ================= */
+  async function startTrader(symbol) {
+    const sym = (symbol || state.selectedCoin || "BTCUSDT").trim().toUpperCase();
+    try {
+      const { ok, data } = await apiJson("/api/trader/start", {
+        method: "POST",
+        body: JSON.stringify({ symbol: sym }),
+      });
+      toast(data.message || (ok ? `Started on ${sym}` : "Unable to start trader"), ok ? "ok" : "err");
+      await fetchStatus();
+    } catch (err) {
+      toast(`Start failed: ${err.message}`, "err");
+    }
+  }
+
+  async function stopTrader() {
+    try {
+      const { data } = await apiJson("/api/trader/stop", { method: "POST" });
+      toast(data.message || "Trader paused.", "info");
+      await fetchStatus();
+    } catch (err) {
+      toast(`Pause failed: ${err.message}`, "err");
+    }
+  }
+
+  async function resetTraderMemory() {
+    try {
+      const { data } = await apiJson("/api/trader/reset", { method: "POST" });
+      toast(data.message || "Trader memory reset.", "ok");
+      $("resetModal").hidden = true;
+      await fetchStatus();
+      await loadTrades();
+    } catch (err) {
+      toast(`Reset failed: ${err.message}`, "err");
+    }
+  }
+
+  /* ================= Terminal: Indicators & Trades ================= */
+  async function loadIndicators(showToast = true) {
+    const btn = $("btnRefreshIndicators");
+    btn.disabled = true;
+    btn.textContent = "Loading…";
+    try {
+      const sym = state.status?.trader?.symbol || state.selectedCoin || "BTCUSDT";
+      const { data } = await apiJson(`/api/trader/indicators?symbol=${encodeURIComponent(sym)}`);
+      state.indicatorsLoaded = true;
+      if (!data.ok) {
+        $("indReason").textContent = data.error || "Unable to load live indicators.";
+        if (showToast) toast(data.error || "Market data unavailable", "err");
+        return;
+      }
+      const ind = data.indicators;
+      const sig = data.technical_signal || {};
+      $("indSymbol").textContent = data.symbol;
+      $("indPrice").textContent = fmtPrice(ind.price);
+      $("indTrend").textContent = ind.trend;
+      $("indTrend").className = `v mono ${ind.trend === "BULLISH" ? "text-emerald" : ind.trend === "BEARISH" ? "text-rose" : "text-muted"}`;
+      $("indRsi").textContent = ind.rsi.toFixed(1);
+      $("indRsi").className = `v mono ${ind.rsi <= 30 ? "text-emerald" : ind.rsi >= 70 ? "text-rose" : ""}`;
+      $("indEmas").textContent = `${ind.ema10.toFixed(2)} / ${ind.ema20.toFixed(2)}`;
+      $("indVol").textContent = `${ind.vol_ratio.toFixed(2)}x`;
+      $("indMom").textContent = fmtPct(ind.momentum_pct);
+      $("indMom").className = `v mono ${ind.momentum_pct > 0 ? "text-emerald" : ind.momentum_pct < 0 ? "text-rose" : ""}`;
+      $("indSignal").textContent = `${sig.signal || "HOLD"} (${sig.confidence ?? 0}%)`;
+      $("indSignal").className = `v mono ${sig.signal === "BUY" ? "text-emerald" : sig.signal === "SELL" ? "text-rose" : "text-muted"}`;
+      $("indMeta").textContent = `Binance 1m / 15m klines • Updated ${data.updated_at}`;
+      $("indReason").textContent = sig.reason || "—";
+      if (showToast) toast(`Indicators refreshed for ${data.symbol}`, "ok");
+    } catch (err) {
+      $("indReason").textContent = `Error: ${err.message}`;
+    } finally {
+      btn.disabled = false;
+      btn.textContent = "Refresh Indicators";
+    }
+  }
+
+  async function loadTrades() {
+    const sym = $("filterSymbol").value.trim();
+    const side = $("filterSide").value;
+    const result = $("filterResult").value;
+    const params = new URLSearchParams({ limit: "200" });
+    if (sym) params.set("symbol", sym);
+    if (side) params.set("side", side);
+    if (result) params.set("result", result);
+
+    try {
+      const { data } = await apiJson(`/api/trades?${params.toString()}`);
+      state.trades = data.trades || [];
+      $("tradeCountMeta").textContent = `${data.total || 0} matching trade(s)`;
+      renderTradesTable();
+    } catch (err) {
+      toast(`Failed to load trades: ${err.message}`, "err");
+    }
+  }
+
+  function renderTradesTable() {
+    const tbody = $("tradesTbody");
+    if (!tbody) return;
+    if (!state.trades.length) {
+      tbody.innerHTML = '<tr><td colspan="8" class="td-empty">No closed trades match the current filter.</td></tr>';
+      return;
+    }
+
+    const key = state.sortKey;
+    const dir = state.sortDir === "asc" ? 1 : -1;
+    const sorted = [...state.trades].sort((a, b) => {
+      const va = a[key];
+      const vb = b[key];
+      if (typeof va === "number" && typeof vb === "number") return (va - vb) * dir;
+      return String(va || "").localeCompare(String(vb || "")) * dir;
+    });
+
+    tbody.innerHTML = sorted
+      .map((t) => {
+        const cls = t.pnl_pct > 0 ? "text-emerald" : t.pnl_pct < 0 ? "text-rose" : "";
+        return `
+        <tr>
+          <td class="mono">${escHtml(t.timestamp)}</td>
+          <td class="mono"><strong>${escHtml(t.symbol)}</strong></td>
+          <td><span class="state-chip ${t.side === "LONG" ? "chip-long" : "chip-short"}">${escHtml(t.side)}</span></td>
+          <td class="num">${fmtPrice(t.entry_price)}</td>
+          <td class="num">${fmtPrice(t.exit_price)}</td>
+          <td class="num ${cls}">${fmtPct(t.pnl_pct)}</td>
+          <td class="num ${cls}">${fmtUsd(t.pnl_usd, true)}</td>
+          <td class="td-reason" title="${escHtml(t.reason)}">${escHtml(t.reason)}</td>
+        </tr>`;
+      })
+      .join("");
+  }
+
+  /* ================= Safe Markdown Renderer (Chat) ================= */
+  function renderMarkdown(raw) {
+    const src = String(raw || "");
+    const parts = [];
+    const codeRe = /```([\w+-]*)\n?([\s\S]*?)```/g;
+    let lastIdx = 0;
+    let match;
+
+    while ((match = codeRe.exec(src)) !== null) {
+      if (match.index > lastIdx) {
+        parts.push(renderInlineBlock(src.slice(lastIdx, match.index)));
+      }
+      const lang = escHtml(match[1] || "code");
+      const code = match[2].replace(/\n$/, "");
+      const encoded = encodeURIComponent(code);
+      parts.push(
+        `<div class="code-block"><div class="code-head"><span>${lang}</span><button type="button" class="copy-btn" data-copy="${encoded}">Copy</button></div><pre><code>${escHtml(code)}</code></pre></div>`
+      );
+      lastIdx = codeRe.lastIndex;
+    }
+    if (lastIdx < src.length) {
+      parts.push(renderInlineBlock(src.slice(lastIdx)));
+    }
+    return parts.join("");
+  }
+
+  function renderInlineBlock(text) {
+    const lines = text.split("\n");
+    const out = [];
+    let inList = false;
+
+    const inlineFmt = (s) =>
+      escHtml(s)
+        .replace(/`([^`]+)`/g, "<code>$1</code>")
+        .replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>")
+        .replace(/\*([^*\n]+)\*/g, "<em>$1</em>");
+
+    for (const rawLine of lines) {
+      const line = rawLine.trimEnd();
+      if (/^#{1,4}\s+/.test(line)) {
+        if (inList) { out.push("</ul>"); inList = false; }
+        out.push(`<h4>${inlineFmt(line.replace(/^#{1,4}\s+/, ""))}</h4>`);
+      } else if (/^\s*[-*•]\s+/.test(line)) {
+        if (!inList) { out.push("<ul>"); inList = true; }
+        out.push(`<li>${inlineFmt(line.replace(/^\s*[-*•]\s+/, ""))}</li>`);
+      } else if (!line.trim()) {
+        if (inList) { out.push("</ul>"); inList = false; }
+      } else {
+        if (inList) { out.push("</ul>"); inList = false; }
+        out.push(`<p>${inlineFmt(line)}</p>`);
+      }
+    }
+    if (inList) out.push("</ul>");
+    return out.join("");
+  }
+
+  /* ================= AI Chat Console ================= */
+  async function loadChatHistory() {
+    try {
+      const { data } = await apiJson("/api/chat/history");
+      state.chatLoaded = true;
+      const msgs = data.messages || [];
+      if (msgs.length) {
+        $("chatMessages").innerHTML = "";
+        msgs.forEach((m) => appendChatBubble(m));
+      }
+    } catch (_) {
+      // keep welcome state
+    }
+  }
+
+  function appendChatBubble(msg) {
+    const box = $("chatMessages");
+    const welcome = box.querySelector(".chat-welcome");
+    if (welcome) welcome.remove();
+
+    const div = document.createElement("div");
+    div.className = `msg msg-${msg.role === "user" ? "user" : "assistant"}`;
+    const isFallback = msg.source === "fallback";
+    const head =
+      msg.role === "user"
+        ? `<div class="msg-head"><span>You</span><span class="mono">${escHtml(msg.time || "")}</span></div>`
+        : `<div class="msg-head"><span class="route-badge ${isFallback ? "route-fallback" : ""}">${escHtml(msg.agent || "Stark Agent AI")}${isFallback ? " (fallback)" : ""}</span><span class="mono">${escHtml(msg.time || "")}</span></div>`;
+
+    const body = msg.role === "user" ? escHtml(msg.content).replace(/\n/g, "<br>") : renderMarkdown(msg.content);
+    div.innerHTML = `${head}<div class="msg-bubble">${body}</div>`;
+    box.appendChild(div);
+    box.scrollTop = box.scrollHeight;
+    return div;
+  }
+
+  async function sendChat(text) {
+    const clean = (text || "").trim();
+    if (!clean) return;
+    const input = $("chatInput");
+    const btn = $("chatSendBtn");
+    const now = new Date().toTimeString().slice(0, 8);
+
+    appendChatBubble({ role: "user", content: clean, time: now });
+    input.value = "";
+    input.style.height = "";
+    btn.disabled = true;
+
+    const thinking = document.createElement("div");
+    thinking.className = "msg msg-assistant";
+    thinking.innerHTML = `<div class="msg-head"><span class="route-badge">Routing…</span></div><div class="msg-bubble"><div class="typing-dots"><span></span><span></span><span></span></div></div>`;
+    $("chatMessages").appendChild(thinking);
+    $("chatMessages").scrollTop = $("chatMessages").scrollHeight;
+
+    try {
+      const { ok, data } = await apiJson("/api/chat", {
+        method: "POST",
+        body: JSON.stringify({ message: clean }),
+      });
+      thinking.remove();
+      if (!ok) {
+        toast(data.error || "Chat request failed", "err");
+        return;
+      }
+      if (clean.toLowerCase() === "clear" || clean.toLowerCase() === "reset") {
+        resetChatDom();
+        toast("Chat memory cleared.", "info");
+        return;
+      }
+      appendChatBubble({
+        role: "assistant",
+        content: data.reply,
+        time: data.time,
+        agent: data.agent,
+        source: data.source,
+      });
+      fetchStatus();
+    } catch (err) {
+      thinking.remove();
+      toast(`Chat error: ${err.message}`, "err");
+    } finally {
+      btn.disabled = false;
+      input.focus();
+    }
+  }
+
+  function resetChatDom() {
+    $("chatMessages").innerHTML = `
+      <div class="chat-welcome">
+        <h3>Stark Agent Online</h3>
+        <p>Conversation cleared. Chat naturally or tap a quick prompt chip above.</p>
+      </div>`;
+  }
+
+  async function clearChat() {
+    try {
+      await apiJson("/api/chat/clear", { method: "POST" });
+      resetChatDom();
+      toast("Conversation memory cleared.", "info");
+      fetchStatus();
+    } catch (err) {
+      toast(`Clear failed: ${err.message}`, "err");
+    }
+  }
+
+  /* ================= Keys Health ================= */
+  async function loadKeysStatus() {
+    try {
+      const { data } = await apiJson("/api/keys/status");
+      state.keysLoaded = true;
+      renderKeysStatus(data);
+    } catch (err) {
+      toast(`Failed to load key status: ${err.message}`, "err");
+    }
+  }
+
+  function renderChain(containerId, models) {
+    const el = $(containerId);
+    if (!el) return;
+    if (!models || !models.length) {
+      el.innerHTML = '<span class="text-muted">None configured</span>';
+      return;
+    }
+    el.innerHTML = models
+      .map((m, i) => `${i > 0 ? '<span class="chain-arrow">→</span>' : ""}<span class="model-pill ${i === 0 ? "primary" : ""}">${escHtml(m)}</span>`)
+      .join("");
+  }
+
+  function renderKeysStatus(data) {
+    $("envStatusVal").textContent = data.env_exists ? "DETECTED (.env)" : "MISSING (.env)";
+    $("envStatusVal").className = `v mono ${data.env_exists ? "text-emerald" : "text-amber"}`;
+    $("gemKeySummary").textContent = `${data.gemini_ready} / ${data.gemini_keys} ready`;
+    $("orKeySummary").textContent = `${data.openrouter_ready} / ${data.openrouter_keys} ready`;
+    $("lastActiveModel").textContent = data.last_model ? `${data.last_provider}: ${data.last_model}` : "None yet";
+
+    renderChain("geminiChain", data.gemini_models);
+    renderChain("openrouterChain", data.openrouter_models);
+
+    const lastResults = data.last_test?.results || [];
+    if (data.last_test?.tested_at) {
+      $("keysTestedMeta").textContent = `Last live probe at ${data.last_test.tested_at} • Raw API keys are never exposed.`;
+    }
+    const resultMap = new Map(lastResults.map((r) => [`${r.provider}:${r.label}`, r]));
+
+    const tbody = $("keysTbody");
+    const keys = data.keys || [];
+    if (!keys.length) {
+      tbody.innerHTML = '<tr><td colspan="7" class="td-empty">No Gemini or OpenRouter API keys found in .env.</td></tr>';
+      return;
+    }
+
+    tbody.innerHTML = keys
+      .map((k) => {
+        const probe = resultMap.get(`${k.provider}:${k.label}`);
+        let statusHtml = '<span class="state-chip chip-idle">UNTESTED</span>';
+        let modelText = "—";
+        let latencyText = "—";
+        let details = "Click Run Key Health Check";
+
+        if (probe) {
+          statusHtml = probe.ok
+            ? '<span class="state-chip chip-running">OK</span>'
+            : '<span class="state-chip chip-short">FAIL</span>';
+          modelText = probe.model || "—";
+          latencyText = probe.latency_ms != null ? `${probe.latency_ms.toFixed(0)} ms` : "—";
+          details = probe.ok
+            ? "Verified live"
+            : `${probe.status_code ? "HTTP " + probe.status_code : "ERR"} (${probe.error_kind || "error"}): ${probe.message || ""}`;
+        } else if (k.in_cooldown) {
+          statusHtml = '<span class="state-chip chip-warn">COOLDOWN</span>';
+          details = `Cooling down (${k.cooldown_secs}s left)`;
+        } else if (k.cooling_models && k.cooling_models.length) {
+          statusHtml = '<span class="state-chip chip-warn">PARTIAL</span>';
+          details = `Cooling: ${k.cooling_models.join(", ")}`;
+        }
+
+        return `
+        <tr>
+          <td class="mono"><strong>${escHtml(k.provider.toUpperCase())}</strong></td>
+          <td class="mono">${escHtml(k.label)}</td>
+          <td class="mono text-cyan">${escHtml(k.masked_key)}</td>
+          <td>${statusHtml}</td>
+          <td class="mono">${escHtml(modelText)}</td>
+          <td class="num">${escHtml(latencyText)}</td>
+          <td class="td-reason" title="${escHtml(details)}">${escHtml(details)}</td>
+        </tr>`;
+      })
+      .join("");
+  }
+
+  async function runKeyHealthTest() {
+    const btn = $("btnRunKeyTest");
+    const quickBtn = $("btnQuickKeyTest");
+    const spinner = $("keyTestSpinner");
+    const txt = $("keyTestBtnText");
+
+    btn.disabled = true;
+    quickBtn.disabled = true;
+    spinner.hidden = false;
+    txt.textContent = "Probing Keys…";
+
+    try {
+      const { data } = await apiJson("/api/keys/test", { method: "POST" });
+      const sum = data.summary || { working: 0, total: 0 };
+      toast(`Key test done: ${sum.working}/${sum.total} working`, sum.working > 0 ? "ok" : "err");
+      await loadKeysStatus();
+      await fetchStatus();
+    } catch (err) {
+      toast(`Key test failed: ${err.message}`, "err");
+    } finally {
+      btn.disabled = false;
+      quickBtn.disabled = false;
+      spinner.hidden = true;
+      txt.textContent = "Run Key Health Check";
+    }
+  }
+
+  /* ================= Event Listeners ================= */
+  function bindEvents() {
+    document.querySelectorAll(".nav-item, .bottom-nav-item").forEach((btn) => {
+      btn.addEventListener("click", () => switchView(btn.dataset.view));
+    });
+
+    $("sidebarToggle").addEventListener("click", () => {
+      $("sidebar").classList.toggle("collapsed");
+      setTimeout(() => { if (state.view === "overview") drawEquityChart(); }, 280);
+    });
+
+    $("globalRefreshBtn").addEventListener("click", async () => {
+      await fetchStatus();
+      if (state.view === "terminal") loadTrades();
+      if (state.view === "keys") loadKeysStatus();
+      toast("Telemetry synced.", "info");
+    });
+
+    $("bannerToggleTraderBtn").addEventListener("click", () => {
+      if (state.status?.trader?.running) stopTrader();
+      else startTrader(state.selectedCoin);
+    });
+
+    $("btnStartTrader").addEventListener("click", () => startTrader(state.selectedCoin));
+    $("btnStopTrader").addEventListener("click", stopTrader);
+
+    document.querySelectorAll(".coin-pill").forEach((pill) => {
+      pill.addEventListener("click", () => {
+        const coin = pill.dataset.coin;
+        state.selectedCoin = coin;
+        document.querySelectorAll(".coin-pill").forEach((p) => p.classList.toggle("active", p === pill));
+        startTrader(coin);
+      });
+    });
+
+    $("customCoinForm").addEventListener("submit", (e) => {
+      e.preventDefault();
+      const val = $("customCoinInput").value.trim().toUpperCase();
+      if (!val) return;
+      startTrader(val);
+      $("customCoinInput").value = "";
+    });
+
+    $("btnQuickKeyTest").addEventListener("click", () => {
+      switchView("keys");
+      runKeyHealthTest();
+    });
+    $("btnRunKeyTest").addEventListener("click", runKeyHealthTest);
+
+    $("btnResetMemory").addEventListener("click", () => { $("resetModal").hidden = false; });
+    $("cancelResetBtn").addEventListener("click", () => { $("resetModal").hidden = true; });
+    $("resetModal").addEventListener("click", (e) => {
+      if (e.target === $("resetModal")) $("resetModal").hidden = true;
+    });
+    $("confirmResetBtn").addEventListener("click", resetTraderMemory);
+
+    // Terminal filters & sorting
+    $("btnRefreshIndicators").addEventListener("click", () => loadIndicators(true));
+    ["filterSymbol", "filterSide", "filterResult"].forEach((id) => {
+      $(id).addEventListener("input", loadTrades);
+      $(id).addEventListener("change", loadTrades);
+    });
+    document.querySelectorAll("#tradesTable th[data-sort]").forEach((th) => {
+      th.addEventListener("click", () => {
+        const key = th.dataset.sort;
+        if (state.sortKey === key) state.sortDir = state.sortDir === "asc" ? "desc" : "asc";
+        else { state.sortKey = key; state.sortDir = "desc"; }
+        renderTradesTable();
+      });
+    });
+    document.querySelectorAll("#eventTagFilters .chip-filter").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        state.eventFilter = btn.dataset.tag;
+        document.querySelectorAll("#eventTagFilters .chip-filter").forEach((b) => b.classList.toggle("active", b === btn));
+        renderEvents(state.status?.events || []);
+      });
+    });
+
+    // Chat
+    $("chatForm").addEventListener("submit", (e) => {
+      e.preventDefault();
+      sendChat($("chatInput").value);
+    });
+    $("chatInput").addEventListener("keydown", (e) => {
+      if (e.key === "Enter" && !e.shiftKey) {
+        e.preventDefault();
+        sendChat($("chatInput").value);
+      }
+    });
+    $("chatInput").addEventListener("input", function () {
+      this.style.height = "auto";
+      this.style.height = Math.min(140, this.scrollHeight) + "px";
+    });
+    $("btnClearChat").addEventListener("click", clearChat);
+    document.querySelectorAll(".prompt-chip").forEach((chip) => {
+      chip.addEventListener("click", () => sendChat(chip.dataset.prompt));
+    });
+    $("chatMessages").addEventListener("click", async (e) => {
+      const btn = e.target.closest(".copy-btn");
+      if (!btn) return;
+      try {
+        const code = decodeURIComponent(btn.dataset.copy || "");
+        await navigator.clipboard.writeText(code);
+        btn.textContent = "Copied!";
+        setTimeout(() => (btn.textContent = "Copy"), 1500);
+      } catch (_) {
+        toast("Copy not permitted in this browser context.", "err");
+      }
+    });
+  }
+
+  document.addEventListener("DOMContentLoaded", () => {
+    bindEvents();
+    setupChartHover();
+    startRealtime();
+  });
+})();
