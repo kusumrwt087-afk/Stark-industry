@@ -21,6 +21,14 @@ ANALYSIS_INTERVAL_SEC = 60
 POLL_INTERVAL_SEC = 15
 AI_CONFIDENCE_THRESHOLD = 75
 TECH_CONFIDENCE_THRESHOLD = 75
+DEFAULT_SETTINGS = {
+    "tp_pct": 0.6,
+    "sl_pct": 0.3,
+    "trail_pct": 0.4,
+    "max_daily_loss_pct": 3.0,
+    "check_interval_sec": 60,
+    "scanner_symbols": "BTCUSDT,ETHUSDT,SOLUSDT",
+}
 
 state = {
     "running": False,
@@ -45,6 +53,8 @@ _thread = None
 _loaded_db_path = None
 _events = deque(maxlen=50)
 _pending_alerts = deque(maxlen=50)
+_price_cache = {}
+_price_cache_lock = threading.Lock()
 
 
 def _now_str():
@@ -89,7 +99,9 @@ def init_db():
                 price REAL,
                 result TEXT,
                 profit REAL,
-                reason TEXT
+                reason TEXT,
+                entry_price REAL,
+                entry_timestamp TEXT
             )
         ''')
         c.execute('''
@@ -110,6 +122,21 @@ def init_db():
                 strategy TEXT
             )
         ''')
+        c.execute('''
+            CREATE TABLE IF NOT EXISTS settings (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            )
+        ''')
+        columns = {row[1] for row in c.execute("PRAGMA table_info(trades)")}
+        if "entry_price" not in columns:
+            c.execute("ALTER TABLE trades ADD COLUMN entry_price REAL")
+        if "entry_timestamp" not in columns:
+            c.execute("ALTER TABLE trades ADD COLUMN entry_timestamp TEXT")
+        c.executemany(
+            "INSERT OR IGNORE INTO settings (key, value) VALUES (?, ?)",
+            [(key, str(value)) for key, value in DEFAULT_SETTINGS.items()],
+        )
         c.execute(
             'INSERT OR IGNORE INTO account (key, value) VALUES (?, ?)',
             ('balance', INITIAL_BALANCE),
@@ -117,6 +144,51 @@ def init_db():
         conn.commit()
     finally:
         conn.close()
+
+
+def get_settings():
+    """Return persisted trader settings, falling back safely for old databases."""
+    init_db()
+    conn = sqlite3.connect(DB_NAME)
+    try:
+        rows = dict(conn.execute("SELECT key, value FROM settings"))
+    finally:
+        conn.close()
+    settings = dict(DEFAULT_SETTINGS)
+    for key in ("tp_pct", "sl_pct", "trail_pct", "max_daily_loss_pct", "check_interval_sec"):
+        if key in rows:
+            settings[key] = float(rows[key])
+    if rows.get("scanner_symbols"):
+        settings["scanner_symbols"] = rows["scanner_symbols"]
+    return settings
+
+
+def save_settings(settings):
+    """Persist the complete, already validated settings mapping."""
+    init_db()
+    conn = sqlite3.connect(DB_NAME)
+    try:
+        conn.executemany(
+            "INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)",
+            [(key, str(value)) for key, value in settings.items()],
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def get_cached_crypto_price(symbol, cache_seconds=7):
+    """Return a recently cached Binance price, serializing concurrent refreshes."""
+    sym = symbol.upper()
+    now = time.monotonic()
+    with _price_cache_lock:
+        cached = _price_cache.get(sym)
+        if cached and now - cached[0] < cache_seconds:
+            return cached[1]
+        price = get_crypto_price(sym)
+        if price:
+            _price_cache[sym] = (time.monotonic(), price)
+        return price
 
 
 def load_balance():
@@ -202,15 +274,21 @@ def _update_open_position_peak(peak_pnl_pct):
         conn.close()
 
 
-def _record_closed_trade(symbol, position, price, result, pnl, entry_reason, new_balance):
+def _record_closed_trade(
+    symbol, position, price, result, pnl, entry_reason, new_balance, entry_price, entry_timestamp
+):
     init_db()
     conn = sqlite3.connect(DB_NAME)
     try:
         c = conn.cursor()
         c.execute(
-            'INSERT INTO trades (timestamp, symbol, action, price, result, profit, reason) '
-            'VALUES (?, ?, ?, ?, ?, ?, ?)',
-            (str(datetime.now()), symbol, f"CLOSE_{position}", float(price), result, float(pnl), entry_reason),
+            'INSERT INTO trades '
+            '(timestamp, symbol, action, price, result, profit, reason, entry_price, entry_timestamp) '
+            'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
+            (
+                str(datetime.now()), symbol, f"CLOSE_{position}", float(price), result,
+                float(pnl), entry_reason, float(entry_price), entry_timestamp,
+            ),
         )
         c.execute(
             'INSERT OR REPLACE INTO account (key, value) VALUES (?, ?)',
@@ -480,6 +558,7 @@ def _manage_open_position(symbol, price):
         entry_price = state["entry_price"]
         peak_pnl_pct = state["peak_pnl_pct"]
         entry_reason = state["entry_reason"]
+        entry_timestamp = state["opened_at"]
 
     if position is None:
         return
@@ -494,9 +573,13 @@ def _manage_open_position(symbol, price):
                 _update_open_position_peak(pnl)
         peak_pnl_pct = pnl
 
-    hit_tp = pnl >= TAKE_PROFIT_PCT
-    hit_sl = pnl <= STOP_LOSS_PCT
-    hit_trail = peak_pnl_pct >= TRAILING_ACTIVATE_PCT and pnl <= (peak_pnl_pct * TRAILING_DROP_RATIO)
+    settings = get_settings()
+    tp_pct = settings["tp_pct"]
+    sl_pct = -settings["sl_pct"]
+    trail_pct = settings["trail_pct"]
+    hit_tp = pnl >= tp_pct
+    hit_sl = pnl <= sl_pct
+    hit_trail = peak_pnl_pct >= trail_pct and pnl <= (peak_pnl_pct * TRAILING_DROP_RATIO)
 
     if hit_tp or hit_sl or hit_trail:
         exit_tag = "TP" if hit_tp else ("SL" if hit_sl else "TRAIL")
@@ -513,7 +596,10 @@ def _manage_open_position(symbol, price):
             state["opened_at"] = ""
             state["last_decision"] = f"CLOSE_{position} ({exit_tag}, {pnl:+.2f}%)"
             state["last_check_time"] = _now_str()
-            _record_closed_trade(symbol, position, price, result, pnl, f"{entry_reason} [{exit_tag}]", new_bal)
+            _record_closed_trade(
+                symbol, position, price, result, pnl, f"{entry_reason} [{exit_tag}]",
+                new_bal, entry_price, entry_timestamp,
+            )
         _log_event(
             f"{emoji} CLOSED {position} {symbol} @ ${price:.2f} ({exit_tag}) | "
             f"{result}: {pnl:+.2f}% | Balance: ${new_bal:.2f}",
@@ -522,8 +608,30 @@ def _manage_open_position(symbol, price):
 
 
 def _check_entry_signal(symbol, price, now_ts):
+    settings = get_settings()
+    conn = sqlite3.connect(DB_NAME)
+    try:
+        row = conn.execute(
+            "SELECT COALESCE(SUM(profit), 0) FROM trades "
+            "WHERE date(timestamp) = date('now', 'localtime')"
+        ).fetchone()
+        daily_pnl_pct = float(row[0] or 0.0)
+    finally:
+        conn.close()
+    if daily_pnl_pct <= -settings["max_daily_loss_pct"]:
+        message = (
+            f"Daily loss limit reached ({daily_pnl_pct:.2f}% / "
+            f"-{settings['max_daily_loss_pct']:.2f}%); new entries blocked."
+        )
+        with _lock:
+            state["running"] = False
+            state["last_decision"] = "PAUSED (daily loss limit)"
+            state["last_check_time"] = _now_str()
+        _log_event(message, alert=True)
+        return
+
     with _lock:
-        if now_ts - state["last_ai_check_ts"] < ANALYSIS_INTERVAL_SEC:
+        if now_ts - state["last_ai_check_ts"] < settings["check_interval_sec"]:
             return
         state["last_ai_check_ts"] = now_ts
 
@@ -607,7 +715,8 @@ def _trading_loop():
             _run_tick()
         except Exception as exc:
             _log_event(f"Trader loop error: {exc}")
-        _stop_event.wait(POLL_INTERVAL_SEC)
+        interval = min(POLL_INTERVAL_SEC, get_settings()["check_interval_sec"])
+        _stop_event.wait(max(1.0, interval))
 
 
 def start(symbol="BTCUSDT"):
@@ -638,13 +747,19 @@ def start(symbol="BTCUSDT"):
         state["last_price"] = price
         state["last_ai_check_ts"] = 0.0
     _stop_event.clear()
+    settings = get_settings()
     if _thread is None or not _thread.is_alive():
         _thread = threading.Thread(target=_trading_loop, daemon=True)
         _thread.start()
-    _log_event(f"Started on {sym} @ ${price:.2f} (TP {TAKE_PROFIT_PCT:+.2f}% / SL {STOP_LOSS_PCT:+.2f}%)", alert=False)
+    _log_event(
+        f"Started on {sym} @ ${price:.2f} "
+        f"(TP +{settings['tp_pct']:.2f}% / SL -{settings['sl_pct']:.2f}%)",
+        alert=False,
+    )
     return (
         f"Stark Trader started on {sym} (Current Price: ${price:.2f}) 🚀\n"
-        f"Strategy: AI + Technical Indicator Fallback | TP: {TAKE_PROFIT_PCT:+.2f}% / SL: {STOP_LOSS_PCT:+.2f}%"
+        f"Strategy: AI + Technical Indicator Fallback | "
+        f"TP: +{settings['tp_pct']:.2f}% / SL: -{settings['sl_pct']:.2f}%"
     )
 
 
@@ -671,13 +786,14 @@ def status(fetch_live=True):
         last_dec = state["last_decision"]
         last_chk = state["last_check_time"]
 
-    if fetch_live and pos is not None and lp <= 0:
-        fetched = get_crypto_price(sym)
+    if fetch_live:
+        fetched = get_cached_crypto_price(sym)
         if fetched:
             lp = fetched
             with _lock:
                 state["last_price"] = fetched
 
+    settings = get_settings()
     header = f"Mode: {'RUNNING' if run else 'STOPPED'} | Coin: {sym} | Price: ${lp:.2f} | Balance: ${bal:.2f}"
     strat_line = f"Strategy: {strat_mode}"
     if last_chk:
@@ -690,7 +806,8 @@ def status(fetch_live=True):
         upnl_usd = bal * (upnl_pct / 100.0)
         pos_line = (
             f"Position: {pos} @ ${ep:.2f} | Unrealized P&L: {upnl_pct:+.2f}% (${upnl_usd:+.2f}) | "
-            f"Peak: {peak:+.2f}% | TP: {TAKE_PROFIT_PCT:+.2f}% / SL: {STOP_LOSS_PCT:+.2f}%"
+            f"Peak: {peak:+.2f}% | TP: +{settings['tp_pct']:.2f}% / "
+            f"SL: -{settings['sl_pct']:.2f}%"
         )
         lines = [header, strat_line, pos_line]
         if reason:

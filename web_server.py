@@ -9,6 +9,7 @@ Run with:
 from collections import deque
 from datetime import datetime
 import json
+import math
 import os
 import platform
 import re
@@ -38,6 +39,16 @@ _chat_lock = threading.Lock()
 _key_test_lock = threading.Lock()
 _chat_log = deque(maxlen=60)
 _last_key_test = {"tested_at": None, "results": []}
+_market_cache = {}
+_market_cache_lock = threading.Lock()
+_DEFAULT_SCANNER_SYMBOLS = ("BTCUSDT", "ETHUSDT", "SOLUSDT")
+_SETTING_BOUNDS = {
+    "tp_pct": (0.05, 20.0),
+    "sl_pct": (0.05, 20.0),
+    "trail_pct": (0.05, 20.0),
+    "max_daily_loss_pct": (0.1, 100.0),
+    "check_interval_sec": (5, 3600),
+}
 
 ROUTE_LABELS = {
     "coder": "Stark Coder",
@@ -70,7 +81,9 @@ def _parse_event_line(raw_line):
         ts, text = "", raw_line
 
     low = text.lower()
-    if "tech_fallback" in low or "tech:" in low:
+    if "daily loss limit" in low:
+        tag = "RISK"
+    elif "tech_fallback" in low or "tech:" in low:
         tag = "TECH_FALLBACK"
     elif "[tp]" in low or "(tp)" in low:
         tag = "TP"
@@ -83,7 +96,9 @@ def _parse_event_line(raw_line):
     else:
         tag = "INFO"
 
-    if "closed" in low and "profit" in low:
+    if "daily loss limit" in low:
+        level = "warn"
+    elif "closed" in low and "profit" in low:
         level = "profit"
     elif "closed" in low and "loss" in low:
         level = "loss"
@@ -217,8 +232,9 @@ def _build_open_position_payload(snap):
     upnl_pct = stark_trader.calc_unrealized_pnl(pos, ep, lp) if lp > 0 else 0.0
     upnl_usd = bal * (upnl_pct / 100.0)
 
-    tp_pct = float(stark_trader.TAKE_PROFIT_PCT)
-    sl_pct = float(stark_trader.STOP_LOSS_PCT)
+    settings = stark_trader.get_settings()
+    tp_pct = float(settings["tp_pct"])
+    sl_pct = -float(settings["sl_pct"])
     if pos == "LONG":
         tp_price = ep * (1.0 + tp_pct / 100.0)
         sl_price = ep * (1.0 + sl_pct / 100.0)
@@ -231,7 +247,7 @@ def _build_open_position_payload(snap):
     progress_pct = round(max(0.0, min(100.0, raw_progress)), 1)
     entry_marker_pct = round(((0.0 - sl_pct) / span) * 100.0, 1) if span > 0 else 33.3
     trail_marker_pct = (
-        round(((stark_trader.TRAILING_ACTIVATE_PCT - sl_pct) / span) * 100.0, 1)
+        round(((float(settings["trail_pct"]) - sl_pct) / span) * 100.0, 1)
         if span > 0
         else 75.0
     )
@@ -251,7 +267,7 @@ def _build_open_position_payload(snap):
         "progress_pct": progress_pct,
         "entry_marker_pct": entry_marker_pct,
         "trail_marker_pct": trail_marker_pct,
-        "trailing_activate_pct": float(stark_trader.TRAILING_ACTIVATE_PCT),
+        "trailing_activate_pct": float(settings["trail_pct"]),
         "entry_reason": snap["entry_reason"],
         "strategy": snap["entry_strategy"] or "AI",
         "opened_at": snap["opened_at"],
@@ -283,6 +299,12 @@ def _get_trader_snapshot():
 def _build_status_payload():
     ai_status = ai_brain.status()
     snap, raw_events = _get_trader_snapshot()
+    settings = stark_trader.get_settings()
+    live_price = stark_trader.get_cached_crypto_price(snap["symbol"])
+    if live_price:
+        snap["last_price"] = float(live_price)
+        with stark_trader._lock:
+            stark_trader.state["last_price"] = float(live_price)
     enriched_trades, curve = _load_all_trades_chronological()
     stats = _compute_stats(enriched_trades)
 
@@ -313,9 +335,9 @@ def _build_status_payload():
             "strategy_mode": snap["strategy_mode"],
             "last_decision": snap["last_decision"],
             "last_check_time": snap["last_check_time"],
-            "take_profit_pct": float(stark_trader.TAKE_PROFIT_PCT),
-            "stop_loss_pct": float(stark_trader.STOP_LOSS_PCT),
-            "trailing_activate_pct": float(stark_trader.TRAILING_ACTIVATE_PCT),
+            "take_profit_pct": float(settings["tp_pct"]),
+            "stop_loss_pct": -float(settings["sl_pct"]),
+            "trailing_activate_pct": float(settings["trail_pct"]),
             "trailing_drop_ratio": float(stark_trader.TRAILING_DROP_RATIO),
             "open_position": _build_open_position_payload(snap),
         },
@@ -562,6 +584,223 @@ def api_trader_indicators():
             "technical_signal": tech_sig,
         }
     )
+
+
+def _normalize_market_symbol(raw_symbol):
+    symbol = re.sub(r"[^A-Za-z0-9]", "", str(raw_symbol or "")).upper()
+    if symbol and not symbol.endswith("USDT"):
+        symbol += "USDT"
+    return symbol
+
+
+def _cached_market_data(key, ttl, loader):
+    now = time.monotonic()
+    with _market_cache_lock:
+        cached = _market_cache.get(key)
+        if cached and now - cached[0] < ttl:
+            return cached[1]
+        result = loader()
+        if result is not None:
+            _market_cache[key] = (time.monotonic(), result)
+        return result
+
+
+@app.route("/api/scanner")
+def api_scanner():
+    def _scan():
+        settings = stark_trader.get_settings()
+        symbols = list(_DEFAULT_SCANNER_SYMBOLS)
+        for symbol in settings["scanner_symbols"].split(","):
+            normalized = _normalize_market_symbol(symbol)
+            if normalized and normalized not in symbols:
+                symbols.append(normalized)
+        results = []
+        for symbol in symbols:
+            k1m = stark_trader.get_klines(symbol, "1m", 30)
+            k15m = stark_trader.get_klines(symbol, "15m", 30)
+            if not k1m or not k15m:
+                results.append({"symbol": symbol, "ok": False, "error": "Market data unavailable."})
+                continue
+            indicators = stark_trader.compute_indicators(k1m, k15m)
+            signal = stark_trader.evaluate_technical_signal(indicators)
+            live_price = stark_trader.get_cached_crypto_price(symbol) or indicators["price"]
+            results.append({
+                "symbol": symbol,
+                "ok": True,
+                "price": round(float(live_price), 8),
+                "trend": indicators["trend"],
+                "rsi": round(indicators["rsi"], 2),
+                "momentum_pct": round(indicators["momentum_pct"], 4),
+                "volume_ratio": round(indicators["vol_ratio"], 3),
+                "signal": signal["signal"],
+                "confidence": round(float(signal["confidence"]), 1),
+                "reason": signal["reason"],
+            })
+        valid = [item for item in results if item["ok"]]
+        if valid:
+            actionable = [item for item in valid if item["signal"] in ("BUY", "SELL")]
+            best = max(actionable or valid, key=lambda item: item["confidence"])
+            best["best_setup"] = True
+        return {"ok": bool(valid), "updated_at": datetime.now().strftime("%H:%M:%S"), "coins": results}
+
+    payload = _cached_market_data("scanner", 8, _scan)
+    return jsonify(payload or {"ok": False, "error": "Scanner data unavailable.", "coins": []})
+
+
+def _ema_series(values, period):
+    if not values:
+        return []
+    multiplier = 2.0 / (period + 1.0)
+    output = [None] * len(values)
+    if len(values) < period:
+        return output
+    ema = sum(values[:period]) / period
+    output[period - 1] = ema
+    for index in range(period, len(values)):
+        ema = (values[index] - ema) * multiplier + ema
+        output[index] = ema
+    return [round(value, 8) if value is not None else None for value in output]
+
+
+@app.route("/api/trader/candles")
+def api_trader_candles():
+    snap, _ = _get_trader_snapshot()
+    symbol = _normalize_market_symbol(request.args.get("symbol", snap["symbol"]))
+    interval = request.args.get("interval", "1m")
+    try:
+        limit = int(request.args.get("limit", "60"))
+    except ValueError:
+        return jsonify({"ok": False, "error": "limit must be an integer from 1 to 60."}), 400
+    if not re.fullmatch(r"[A-Z0-9]{2,15}USDT", symbol):
+        return jsonify({"ok": False, "error": "A valid USDT trading pair is required."}), 400
+    if interval not in ("1m", "15m"):
+        return jsonify({"ok": False, "error": "interval must be 1m or 15m."}), 400
+    if not 1 <= limit <= 60:
+        return jsonify({"ok": False, "error": "limit must be between 1 and 60."}), 400
+
+    key = ("candles", symbol, interval, limit)
+
+    def _load():
+        raw = stark_trader.get_klines(symbol, interval, limit)
+        if not raw:
+            return None
+        closes = [float(row[4]) for row in raw]
+        candles = [{
+            "time": int(row[0]),
+            "open": float(row[1]),
+            "high": float(row[2]),
+            "low": float(row[3]),
+            "close": closes[index],
+            "volume": float(row[5]),
+        } for index, row in enumerate(raw)]
+        interval_ms = 60_000 if interval == "1m" else 900_000
+        start = candles[0]["time"]
+        end = candles[-1]["time"] + interval_ms
+        markers = []
+        stark_trader.init_db()
+        conn = sqlite3.connect(stark_trader.DB_NAME)
+        try:
+            rows = conn.execute(
+                "SELECT timestamp, action, price, entry_price, entry_timestamp "
+                "FROM trades WHERE symbol = ? ORDER BY id DESC LIMIT 100",
+                (symbol,),
+            ).fetchall()
+            open_row = conn.execute(
+                "SELECT position, entry_price, opened_at FROM open_position WHERE symbol = ?",
+                (symbol,),
+            ).fetchone()
+        finally:
+            conn.close()
+        for closed_at, action, price, entry_price, entry_at in rows:
+            for timestamp, marker_type, marker_price in (
+                (entry_at, "entry", entry_price),
+                (closed_at, "exit", price),
+            ):
+                if not timestamp or marker_price is None:
+                    continue
+                try:
+                    marker_ms = int(datetime.fromisoformat(timestamp).timestamp() * 1000)
+                except ValueError:
+                    continue
+                if start <= marker_ms < end:
+                    index = min(len(candles) - 1, max(0, int((marker_ms - start) / interval_ms)))
+                    markers.append({
+                        "index": index,
+                        "type": marker_type,
+                        "side": "LONG" if "LONG" in action else "SHORT",
+                        "price": float(marker_price),
+                    })
+        if open_row:
+            side, entry_price, entry_at = open_row
+            try:
+                marker_ms = int(datetime.fromisoformat(entry_at).timestamp() * 1000)
+                if start <= marker_ms < end:
+                    markers.append({
+                        "index": min(len(candles) - 1, max(0, int((marker_ms - start) / interval_ms))),
+                        "type": "entry",
+                        "side": side,
+                        "price": float(entry_price),
+                    })
+            except (ValueError, TypeError):
+                pass
+        return {
+            "ok": True,
+            "symbol": symbol,
+            "interval": interval,
+            "updated_at": datetime.now().strftime("%H:%M:%S"),
+            "candles": candles,
+            "ema10": _ema_series(closes, 10),
+            "ema20": _ema_series(closes, 20),
+            "markers": markers,
+        }
+
+    payload = _cached_market_data(key, 5, _load)
+    if payload is None:
+        return jsonify({"ok": False, "error": "Unable to fetch Binance candles right now."}), 502
+    return jsonify(payload)
+
+
+@app.route("/api/settings", methods=["GET"])
+def api_settings_get():
+    return jsonify({"ok": True, "settings": stark_trader.get_settings()})
+
+
+@app.route("/api/settings", methods=["POST"])
+def api_settings_post():
+    body = request.get_json(silent=True)
+    if not isinstance(body, dict) or not body:
+        return jsonify({"ok": False, "error": "A non-empty JSON settings object is required."}), 400
+    allowed = set(_SETTING_BOUNDS) | {"scanner_symbols"}
+    unknown = set(body) - allowed
+    if unknown:
+        return jsonify({"ok": False, "error": f"Unknown setting(s): {', '.join(sorted(unknown))}"}), 400
+    settings = stark_trader.get_settings()
+    for key, value in body.items():
+        if key == "scanner_symbols":
+            if not isinstance(value, str):
+                return jsonify({"ok": False, "error": "scanner_symbols must be a comma-separated string."}), 400
+            symbols = [_normalize_market_symbol(s.strip()) for s in value.split(",") if s.strip()]
+            if not symbols or len(symbols) > 10 or any(
+                not re.fullmatch(r"[A-Z0-9]{2,15}USDT", symbol) for symbol in symbols
+            ):
+                return jsonify({"ok": False, "error": "Provide 1–10 valid USDT pairs in scanner_symbols."}), 400
+            if len(set(symbols)) != len(symbols):
+                return jsonify({"ok": False, "error": "scanner_symbols cannot contain duplicates."}), 400
+            settings[key] = ",".join(symbols)
+            continue
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            return jsonify({"ok": False, "error": f"{key} must be numeric."}), 400
+        numeric = float(value)
+        low, high = _SETTING_BOUNDS[key]
+        if not math.isfinite(numeric) or not low <= numeric <= high:
+            return jsonify({"ok": False, "error": f"{key} must be between {low} and {high}."}), 400
+        if key == "check_interval_sec" and not numeric.is_integer():
+            return jsonify({"ok": False, "error": "check_interval_sec must be a whole number."}), 400
+        settings[key] = int(numeric) if key == "check_interval_sec" else numeric
+    stark_trader.save_settings(settings)
+    with _market_cache_lock:
+        _market_cache.pop("scanner", None)
+    return jsonify({"ok": True, "settings": settings, "message": "Settings saved."})
 
 
 @app.route("/api/trader/start", methods=["POST"])

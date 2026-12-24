@@ -54,6 +54,10 @@
           <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.9"><path d="M21 2l-2 2m-7.61 7.61a5.5 5.5 0 1 1-7.778 7.778 5.5 5.5 0 0 1 7.777-7.777zm0 0L15.5 7.5m0 0l3 3L22 7l-3-3m-3.5 3.5L19 4"/></svg>
           <span>Keys Health</span>
         </button>
+        <button class="nav-item" data-view="settings" id="navSettings">
+          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.9"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .34 1.88l.06.06-1.7 2.94-.08-.03a1.7 1.7 0 0 0-1.82.48l-.06.06h-3.4l-.02-.08a1.7 1.7 0 0 0-1.35-1.34l-.08-.02-1.7-2.94.06-.06A1.7 1.7 0 0 0 10 14.1l-.03-.08v-3.4l.08-.02a1.7 1.7 0 0 0 1.34-1.35l.02-.08h3.4l.06.06a1.7 1.7 0 0 0 1.88.34l.06-.03 2.94 1.7-.03.08a1.7 1.7 0 0 0 .48 1.82l.06.06v3.4l-.08.02A1.7 1.7 0 0 0 19.4 15z"/></svg>
+          <span>Settings</span>
+        </button>
       </nav>
 
       <div class="sidebar-footer">
@@ -275,6 +279,19 @@
               </div>
             </div>
           </section>
+
+          <article class="panel glass-card scanner-panel">
+            <div class="panel-head">
+              <div>
+                <h2 class="panel-title">Multi-Coin Scanner</h2>
+                <p class="panel-sub" id="scannerMeta">Opportunity radar · BTC / ETH / SOL</p>
+              </div>
+              <button class="btn btn-secondary btn-sm" id="btnRefreshScanner">Refresh Radar</button>
+            </div>
+            <div class="scanner-grid" id="scannerGrid">
+              <div class="empty-feed">Loading market opportunities…</div>
+            </div>
+          </article>
         </section>
 
         <!-- VIEW 2: LIVE TRADING TERMINAL -->
@@ -298,6 +315,32 @@
               <div class="ind-box"><span class="k">Tech Signal</span><span class="v mono" id="indSignal">—</span></div>
             </div>
             <p class="ind-reason mono" id="indReason">Click "Refresh Indicators" to pull live Binance klines.</p>
+          </article>
+
+          <article class="panel glass-card candles-panel">
+            <div class="panel-head panel-head-wrap">
+              <div>
+                <h2 class="panel-title">Live Candlestick Chart</h2>
+                <p class="panel-sub" id="candlesMeta">OHLCV · EMA10 / EMA20 · recent trade markers</p>
+              </div>
+              <div class="chart-controls">
+                <div class="timeframe-toggle" role="group" aria-label="Candlestick timeframe">
+                  <button class="chip-filter active" data-interval="1m">1m</button>
+                  <button class="chip-filter" data-interval="15m">15m</button>
+                </div>
+                <button class="btn btn-secondary btn-sm" id="btnRefreshCandles">Refresh Chart</button>
+              </div>
+            </div>
+            <div class="candles-wrap" id="candlesWrap">
+              <canvas id="candlesCanvas" aria-label="Live candlestick chart"></canvas>
+              <div class="candles-tooltip" id="candlesTooltip" hidden></div>
+            </div>
+            <div class="chart-legend mono">
+              <span><i class="legend-dot legend-ema10"></i>EMA10</span>
+              <span><i class="legend-dot legend-ema20"></i>EMA20</span>
+              <span><i class="legend-dot legend-entry"></i>Entry</span>
+              <span><i class="legend-dot legend-exit"></i>Exit</span>
+            </div>
           </article>
 
           <div class="terminal-grid">
@@ -498,6 +541,50 @@
             </article>
           </div>
         </section>
+
+        <!-- VIEW 5: PERSISTED RISK SETTINGS -->
+        <section class="view" id="view-settings" aria-label="Trading Settings and Risk Controls">
+          <article class="panel glass-card">
+            <div class="panel-head">
+              <div>
+                <h2 class="panel-title">Settings &amp; Risk Controls</h2>
+                <p class="panel-sub">Persisted locally in SQLite · applied dynamically to the paper trader</p>
+              </div>
+            </div>
+            <form id="settingsForm" class="settings-form">
+              <div class="settings-grid">
+                <label class="setting-field">
+                  <span class="setting-label">Take Profit <output id="tpPctValue">0.60%</output></span>
+                  <input type="range" id="tpPctInput" min="0.05" max="20" step="0.05">
+                </label>
+                <label class="setting-field">
+                  <span class="setting-label">Stop Loss <output id="slPctValue">0.30%</output></span>
+                  <input type="range" id="slPctInput" min="0.05" max="20" step="0.05">
+                </label>
+                <label class="setting-field">
+                  <span class="setting-label">Trailing Stop Activation <output id="trailPctValue">0.40%</output></span>
+                  <input type="range" id="trailPctInput" min="0.05" max="20" step="0.05">
+                </label>
+                <label class="setting-field">
+                  <span class="setting-label">Maximum Daily Loss <output id="maxDailyLossValue">3.00%</output></span>
+                  <input type="range" id="maxDailyLossInput" min="0.1" max="100" step="0.1">
+                </label>
+                <label class="setting-field">
+                  <span class="setting-label">Analysis Interval <output id="checkIntervalValue">60 sec</output></span>
+                  <input type="range" id="checkIntervalInput" min="5" max="3600" step="5">
+                </label>
+                <label class="setting-field setting-field-wide">
+                  <span class="setting-label">Scanner Symbols <small>Comma-separated USDT pairs</small></span>
+                  <input type="text" id="scannerSymbolsInput" class="input mono" maxlength="120" autocomplete="off" placeholder="BTCUSDT,ETHUSDT,SOLUSDT">
+                </label>
+              </div>
+              <div class="settings-actions">
+                <button class="btn btn-primary" type="submit" id="btnSaveSettings">Save Settings</button>
+                <button class="btn btn-secondary" type="button" id="btnRestoreSettings">Restore Defaults</button>
+              </div>
+            </form>
+          </article>
+        </section>
       </main>
     </div>
   </div>
@@ -519,6 +606,10 @@
     <button class="bottom-nav-item" data-view="keys">
       <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.9"><path d="M21 2l-2 2m-7.61 7.61a5.5 5.5 0 1 1-7.778 7.778 5.5 5.5 0 0 1 7.777-7.777zm0 0L15.5 7.5m0 0l3 3L22 7l-3-3m-3.5 3.5L19 4"/></svg>
       <span>Keys</span>
+    </button>
+    <button class="bottom-nav-item" data-view="settings">
+      <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.9"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .34 1.88l.06.06-1.7 2.94-.08-.03a1.7 1.7 0 0 0-1.82.48l-.06.06h-3.4l-.02-.08a1.7 1.7 0 0 0-1.35-1.34l-.08-.02-1.7-2.94.06-.06A1.7 1.7 0 0 0 10 14.1l-.03-.08v-3.4l.08-.02a1.7 1.7 0 0 0 1.34-1.35l.02-.08h3.4l.06.06a1.7 1.7 0 0 0 1.88.34l.06-.03 2.94 1.7-.03.08a1.7 1.7 0 0 0 .48 1.82l.06.06v3.4l-.08.02A1.7 1.7 0 0 0 19.4 15z"/></svg>
+      <span>Settings</span>
     </button>
   </nav>
 

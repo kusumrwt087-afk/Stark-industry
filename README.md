@@ -26,7 +26,7 @@ Stark-industry/
 │   │   └── index.html      # Single-page Command Center UI (desktop & mobile/Termux)
 │   └── static/
 │       ├── styles.css      # Obsidian glassmorphism theme & responsive layouts
-│       └── app.js          # SSE/polling client, equity chart, chat console & controls
+│       └── app.js          # SSE/polling client, canvas charts, scanner & controls
 ├── core/
 │   ├── __init__.py
 │   └── ai_brain.py         # Repo-root .env loader, active models, cooldown rotation & key diagnostics
@@ -147,10 +147,13 @@ python3 web_server.py
 Open **`http://localhost:5000`** in your browser (or `http://<your-device-ip>:5000` on your local network). Override the port via the `PORT` environment variable (e.g., `PORT=8080 python3 web_server.py`).
 
 Dashboard views:
-- **Command Center** — Live KPI banner (balance, total P&L, win rate, trades), interactive HiDPI equity curve chart, open position card with TP/SL/Trail progress bar, and quick controls (Start/Pause, switch coin, key check, reset memory).
-- **Live Terminal** — Real-time Binance 1m/15m indicators, sortable/filterable SQLite trade history, and color-coded `AI` / `TECH_FALLBACK` event feed.
+- **Command Center** — Live KPI banner (including a fresh cached price while paused), HiDPI equity curve, open position monitor, quick controls, and a multi-coin opportunity radar for BTC/ETH/SOL plus configured pairs.
+- **Live Terminal** — Binance indicators, a pure-canvas 1m/15m candlestick chart with EMA10/EMA20 overlays and available trade markers, sortable SQLite history, and color-coded `AI` / `TECH_FALLBACK` events.
+- **Settings** — SQLite-persisted take-profit, stop-loss, trailing activation, daily loss cap, analysis interval, and scanner pairs, with validated bounds and restore defaults.
 - **AI Console** — Interactive chat wired to `core/ai_brain.py` and the Auto-Router with route badges, quick prompt chips, Markdown + copyable code blocks, and Clear Memory.
 - **Keys Health** — One-click `ai_brain.test_keys()` probe showing masked keys, active model, latency (`ms`), error category, and fallback chains (raw API keys are **never** exposed to the browser).
+
+The dashboard and trader run directly on Python/Flask with no Node/npm build step and no JavaScript CDN dependencies. Public Binance market data is briefly cached to limit requests. Pair switching continues to honor the open-position HTTP 409 guard. `.env` and SQLite database files remain ignored by Git.
 
 ---
 
@@ -159,7 +162,8 @@ Dashboard views:
 > **Disclaimer:** Stark Trader is a **paper-trading simulator** only. It starts with a virtual balance of `$1,000.00`, fetches public Binance market data (no exchange API keys needed), and does **not** execute real orders.
 
 - **Signals (AI + Technical Fallback):** Evaluates 1m RSI(14), 1m EMA(10/20), 15m EMA(20) trend, 5-bar momentum, and volume ratio every 60 seconds using the AI brain. If AI keys are unavailable, rate-limited, or return invalid JSON, it seamlessly falls back to a rule-based EMA crossover / momentum / RSI strategy (`TECH_FALLBACK`) so autonomous trading never stalls.
-- **Exit rules:** Closes at `+0.6%` take-profit (`TP`), `-0.3%` stop-loss (`SL`), or trailing stop (`TRAIL`: when peak P&L ≥ `0.4%` and drops to ≤ 50% of peak).
+- **Exit rules:** Persisted settings control take-profit, stop-loss, and trailing activation (defaults: `+0.6%`, `-0.3%`, and `+0.4%`; trailing closes after a 50% retrace). The daily realized-loss cap blocks new entries and pauses the trader with an event-feed warning.
 - **Persistence:** Closed trades, paper balance, and **open positions** (including entry price, strategy, reason, and peak P&L) are persisted atomically in `stark_memory.db` (ignored by `.gitignore`) so everything survives restarts.
+- **Settings & scanner:** Validated risk settings and scanner symbol preferences are persisted in the same SQLite database; changes are applied by the running trader without restarting it.
 - **Clean terminal output:** Background alerts are queued and displayed cleanly before the next prompt (and viewable via `trade log`) so active typing is never interrupted.
 - **Safety Guard:** Switching to a different coin while a position is open is blocked until the current position closes.

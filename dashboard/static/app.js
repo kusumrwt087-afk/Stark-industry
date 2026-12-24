@@ -8,7 +8,7 @@
     },
     terminal: {
       title: "Live Trading Terminal",
-      sub: "Market indicators, execution history & real-time signal feed",
+      sub: "Live candles, market indicators, execution history & signal feed",
     },
     chat: {
       title: "Stark AI Console",
@@ -17,6 +17,10 @@
     keys: {
       title: "Keys Health & Diagnostics",
       sub: "Masked API key health probes, fallback chains & runtime security",
+    },
+    settings: {
+      title: "Settings & Risk Controls",
+      sub: "Persistent strategy parameters and daily safety limits",
     },
   };
 
@@ -35,6 +39,11 @@
     chatLoaded: false,
     keysLoaded: false,
     indicatorsLoaded: false,
+    scannerLoaded: false,
+    settingsLoaded: false,
+    candleInterval: "1m",
+    candles: null,
+    candleHoverIdx: -1,
   };
 
   const $ = (id) => document.getElementById(id);
@@ -110,14 +119,18 @@
 
     if (view === "overview") {
       requestAnimationFrame(() => drawEquityChart());
+      if (!state.scannerLoaded) loadScanner();
     } else if (view === "terminal") {
       loadTrades();
       if (!state.indicatorsLoaded) loadIndicators(false);
+      loadCandles();
     } else if (view === "chat") {
       if (!state.chatLoaded) loadChatHistory();
       setTimeout(() => $("chatInput")?.focus(), 80);
     } else if (view === "keys") {
       loadKeysStatus();
+    } else if (view === "settings") {
+      loadSettings();
     }
   }
 
@@ -213,7 +226,12 @@
     $("bannerToggleTraderText").textContent = running ? "Pause Trader" : "Start Trader";
     $("bannerToggleTraderBtn").className = running ? "btn btn-secondary" : "btn btn-primary";
 
+    const previousSymbol = state.selectedCoin;
     state.selectedCoin = t.symbol;
+    if (previousSymbol !== t.symbol && state.view === "terminal") {
+      loadCandles();
+      loadIndicators(false);
+    }
     document.querySelectorAll(".coin-pill").forEach((pill) => {
       pill.classList.toggle("active", pill.dataset.coin === t.symbol);
     });
@@ -567,6 +585,10 @@
         method: "POST",
         body: JSON.stringify({ symbol: sym }),
       });
+      if (!ok && data.message && data.message.startsWith("Cannot switch")) {
+        toast(data.message, "err");
+        return;
+      }
       toast(data.message || (ok ? `Started on ${sym}` : "Unable to start trader"), ok ? "ok" : "err");
       await fetchStatus();
     } catch (err) {
@@ -593,6 +615,256 @@
       await loadTrades();
     } catch (err) {
       toast(`Reset failed: ${err.message}`, "err");
+    }
+  }
+
+  /* ================= Multi-Coin Scanner ================= */
+  async function loadScanner() {
+    const grid = $("scannerGrid");
+    if (!grid) return;
+    grid.innerHTML = '<div class="empty-feed">Scanning market opportunities…</div>';
+    try {
+      const { data } = await apiJson("/api/scanner");
+      state.scannerLoaded = true;
+      $("scannerMeta").textContent = `Opportunity radar · Updated ${data.updated_at || "—"}`;
+      const coins = data.coins || [];
+      if (!coins.length) {
+        grid.innerHTML = '<div class="empty-feed">Scanner data is temporarily unavailable.</div>';
+        return;
+      }
+      grid.innerHTML = coins.map((coin) => {
+        if (!coin.ok) {
+          return `<article class="scanner-card scanner-error"><div class="scanner-card-head"><strong>${escHtml(coin.symbol)}</strong><span class="signal-chip signal-hold">OFFLINE</span></div><p>${escHtml(coin.error || "Market data unavailable.")}</p></article>`;
+        }
+        const sigClass = coin.signal === "BUY" ? "signal-buy" : coin.signal === "SELL" ? "signal-sell" : "signal-hold";
+        const trendClass = coin.trend === "BULLISH" ? "text-emerald" : coin.trend === "BEARISH" ? "text-rose" : "text-muted";
+        return `<article class="scanner-card${coin.best_setup ? " scanner-best" : ""}">
+          <div class="scanner-card-head"><strong class="mono">${escHtml(coin.symbol)}</strong>
+            ${coin.best_setup ? '<span class="best-setup-badge">BEST SETUP</span>' : ""}
+            <span class="signal-chip ${sigClass}">${escHtml(coin.signal)}</span></div>
+          <div class="scanner-price mono">${fmtPrice(coin.price)}</div>
+          <div class="scanner-stats mono">
+            <span>15m <b class="${trendClass}">${escHtml(coin.trend)}</b></span>
+            <span>RSI <b>${Number(coin.rsi).toFixed(1)}</b></span>
+            <span>5-bar <b class="${coin.momentum_pct >= 0 ? "text-emerald" : "text-rose"}">${fmtPct(coin.momentum_pct)}</b></span>
+            <span>Vol <b>${Number(coin.volume_ratio).toFixed(2)}x</b></span>
+            <span>Confidence <b>${Number(coin.confidence).toFixed(0)}%</b></span>
+          </div>
+          <button type="button" class="btn btn-secondary btn-sm scanner-switch" data-switch-symbol="${escHtml(coin.symbol)}">Switch Pair</button>
+        </article>`;
+      }).join("");
+    } catch (err) {
+      state.scannerLoaded = false;
+      grid.innerHTML = `<div class="empty-feed">Scanner error: ${escHtml(err.message)}</div>`;
+    }
+  }
+
+  /* ================= Terminal: Candlestick Canvas ================= */
+  async function loadCandles() {
+    const button = $("btnRefreshCandles");
+    if (!button) return;
+    button.disabled = true;
+    try {
+      const symbol = state.status?.trader?.symbol || state.selectedCoin || "BTCUSDT";
+      const params = new URLSearchParams({ symbol, interval: state.candleInterval, limit: "60" });
+      const { ok, data } = await apiJson(`/api/trader/candles?${params.toString()}`);
+      if (!ok || !data.ok) throw new Error(data.error || "Candles unavailable.");
+      state.candles = data;
+      state.candleHoverIdx = -1;
+      $("candlesTooltip").hidden = true;
+      $("candlesMeta").textContent = `${data.symbol} · ${data.interval} · OHLCV · Updated ${data.updated_at}`;
+      requestAnimationFrame(drawCandles);
+    } catch (err) {
+      state.candles = null;
+      $("candlesMeta").textContent = `Chart unavailable: ${err.message}`;
+      drawCandles();
+    } finally {
+      button.disabled = false;
+    }
+  }
+
+  function drawCandles() {
+    const canvas = $("candlesCanvas");
+    const wrap = $("candlesWrap");
+    if (!canvas || !wrap) return;
+    const rect = wrap.getBoundingClientRect();
+    if (rect.width < 80 || rect.height < 100) return;
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    canvas.width = Math.round(rect.width * dpr);
+    canvas.height = Math.round(rect.height * dpr);
+    const ctx = canvas.getContext("2d");
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    const w = rect.width, h = rect.height;
+    ctx.clearRect(0, 0, w, h);
+    const payload = state.candles;
+    if (!payload?.candles?.length) {
+      ctx.fillStyle = "#64748b";
+      ctx.font = '12px "JetBrains Mono", monospace';
+      ctx.textAlign = "center";
+      ctx.fillText("No candle data available", w / 2, h / 2);
+      return;
+    }
+    const candles = payload.candles;
+    const pad = { top: 16, right: 74, bottom: 26, left: 12 };
+    const chartLeft = pad.left, chartRight = w - pad.right;
+    const chartTop = pad.top, chartBottom = h - pad.bottom;
+    const chartWidth = chartRight - chartLeft, chartHeight = chartBottom - chartTop;
+    const lows = candles.map((c) => c.low), highs = candles.map((c) => c.high);
+    let minPrice = Math.min(...lows), maxPrice = Math.max(...highs);
+    const spread = Math.max(maxPrice - minPrice, maxPrice * 0.0001);
+    minPrice -= spread * 0.08;
+    maxPrice += spread * 0.08;
+    const yOf = (price) => chartTop + ((maxPrice - price) / (maxPrice - minPrice)) * chartHeight;
+    const step = chartWidth / candles.length;
+    const xOf = (i) => chartLeft + step * (i + 0.5);
+
+    ctx.font = '10px "JetBrains Mono", monospace';
+    ctx.textAlign = "right";
+    ctx.textBaseline = "middle";
+    for (let i = 0; i <= 4; i++) {
+      const y = chartTop + (chartHeight * i) / 4;
+      const price = maxPrice - ((maxPrice - minPrice) * i) / 4;
+      ctx.strokeStyle = "rgba(148,163,184,0.11)";
+      ctx.beginPath(); ctx.moveTo(chartLeft, y); ctx.lineTo(chartRight, y); ctx.stroke();
+      ctx.fillStyle = "#8492a6";
+      ctx.fillText(fmtPrice(price), w - 5, y);
+    }
+    const drawEma = (values, color) => {
+      ctx.beginPath();
+      let started = false;
+      values.forEach((value, index) => {
+        if (value == null || !Number.isFinite(Number(value))) return;
+        const x = xOf(index), y = yOf(Number(value));
+        if (!started) { ctx.moveTo(x, y); started = true; }
+        else ctx.lineTo(x, y);
+      });
+      ctx.strokeStyle = color; ctx.lineWidth = 1.7; ctx.stroke();
+    };
+    drawEma(payload.ema20 || [], "#a78bfa");
+    drawEma(payload.ema10 || [], "#22d3ee");
+
+    candles.forEach((candle, index) => {
+      const x = xOf(index), up = candle.close >= candle.open;
+      const color = up ? "#10b981" : "#f43f5e";
+      const bodyTop = yOf(Math.max(candle.open, candle.close));
+      const bodyBottom = yOf(Math.min(candle.open, candle.close));
+      const bodyWidth = Math.max(2, Math.min(12, step * 0.66));
+      ctx.strokeStyle = color; ctx.fillStyle = color; ctx.lineWidth = 1;
+      ctx.beginPath(); ctx.moveTo(x, yOf(candle.high)); ctx.lineTo(x, yOf(candle.low)); ctx.stroke();
+      ctx.fillRect(x - bodyWidth / 2, bodyTop, bodyWidth, Math.max(1, bodyBottom - bodyTop));
+    });
+    (payload.markers || []).forEach((marker) => {
+      const x = xOf(marker.index), y = yOf(marker.price);
+      const entry = marker.type === "entry";
+      ctx.fillStyle = entry ? "#38bdf8" : "#fbbf24";
+      ctx.beginPath();
+      if (entry) {
+        ctx.moveTo(x, y - 8); ctx.lineTo(x - 5, y - 1); ctx.lineTo(x + 5, y - 1);
+      } else {
+        ctx.moveTo(x, y + 8); ctx.lineTo(x - 5, y + 1); ctx.lineTo(x + 5, y + 1);
+      }
+      ctx.closePath(); ctx.fill();
+    });
+    ctx.fillStyle = "#64748b"; ctx.textAlign = "left"; ctx.textBaseline = "top";
+    ctx.fillText(new Date(candles[0].time).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }), chartLeft, h - 19);
+    ctx.textAlign = "right";
+    ctx.fillText(new Date(candles[candles.length - 1].time).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }), chartRight, h - 19);
+
+    if (state.candleHoverIdx >= 0 && state.candleHoverIdx < candles.length) {
+      const i = state.candleHoverIdx, c = candles[i], x = xOf(i);
+      ctx.save(); ctx.strokeStyle = "rgba(56,189,248,0.45)"; ctx.setLineDash([3, 3]);
+      ctx.beginPath(); ctx.moveTo(x, chartTop); ctx.lineTo(x, chartBottom); ctx.stroke(); ctx.restore();
+      const tooltip = $("candlesTooltip");
+      const timeText = new Date(c.time).toLocaleString();
+      const ema10 = payload.ema10?.[i] == null ? "—" : fmtPrice(payload.ema10[i]);
+      const ema20 = payload.ema20?.[i] == null ? "—" : fmtPrice(payload.ema20[i]);
+      tooltip.innerHTML = `<strong>${escHtml(timeText)}</strong><br>O ${fmtPrice(c.open)} · H ${fmtPrice(c.high)}<br>L ${fmtPrice(c.low)} · C ${fmtPrice(c.close)}<br><span class="tooltip-ema">EMA10 ${ema10} · EMA20 ${ema20}</span>`;
+      tooltip.hidden = false;
+      tooltip.style.left = `${Math.min(w - 210, Math.max(6, x + 12))}px`;
+      tooltip.style.top = `${Math.max(6, chartTop + 8)}px`;
+    }
+  }
+
+  function setupCandlesHover() {
+    const canvas = $("candlesCanvas");
+    if (!canvas) return;
+    canvas.addEventListener("mousemove", (event) => {
+      const candles = state.candles?.candles || [];
+      if (!candles.length) return;
+      const rect = canvas.getBoundingClientRect();
+      const chartWidth = Math.max(10, rect.width - 86);
+      const x = Math.max(0, Math.min(chartWidth - 1, event.clientX - rect.left - 12));
+      state.candleHoverIdx = Math.min(candles.length - 1, Math.floor((x / chartWidth) * candles.length));
+      drawCandles();
+    });
+    canvas.addEventListener("mouseleave", () => {
+      state.candleHoverIdx = -1;
+      $("candlesTooltip").hidden = true;
+      drawCandles();
+    });
+    if (window.ResizeObserver) new ResizeObserver(drawCandles).observe($("candlesWrap"));
+  }
+
+  /* ================= Persisted Settings ================= */
+  const DEFAULT_SETTINGS = {
+    tp_pct: 0.6,
+    sl_pct: 0.3,
+    trail_pct: 0.4,
+    max_daily_loss_pct: 3,
+    check_interval_sec: 60,
+    scanner_symbols: "BTCUSDT,ETHUSDT,SOLUSDT",
+  };
+
+  function renderSettings(settings) {
+    const fields = [
+      ["tp_pct", "tpPctInput", "tpPctValue", "%"],
+      ["sl_pct", "slPctInput", "slPctValue", "%"],
+      ["trail_pct", "trailPctInput", "trailPctValue", "%"],
+      ["max_daily_loss_pct", "maxDailyLossInput", "maxDailyLossValue", "%"],
+      ["check_interval_sec", "checkIntervalInput", "checkIntervalValue", " sec"],
+    ];
+    fields.forEach(([key, inputId, outputId, suffix]) => {
+      $(inputId).value = String(settings[key]);
+      $(outputId).textContent = `${Number(settings[key]).toFixed(key === "check_interval_sec" ? 0 : 2)}${suffix}`;
+    });
+    $("scannerSymbolsInput").value = settings.scanner_symbols;
+  }
+
+  async function loadSettings() {
+    try {
+      const { data } = await apiJson("/api/settings");
+      if (!data.ok) throw new Error(data.error || "Unable to load settings.");
+      renderSettings(data.settings);
+      state.settingsLoaded = true;
+    } catch (err) {
+      toast(`Settings could not be loaded: ${err.message}`, "err");
+    }
+  }
+
+  function readSettingsForm() {
+    return {
+      tp_pct: Number($("tpPctInput").value),
+      sl_pct: Number($("slPctInput").value),
+      trail_pct: Number($("trailPctInput").value),
+      max_daily_loss_pct: Number($("maxDailyLossInput").value),
+      check_interval_sec: Number($("checkIntervalInput").value),
+      scanner_symbols: $("scannerSymbolsInput").value,
+    };
+  }
+
+  async function saveSettings(settings) {
+    try {
+      const { ok, data } = await apiJson("/api/settings", {
+        method: "POST",
+        body: JSON.stringify(settings),
+      });
+      if (!ok || !data.ok) throw new Error(data.error || "Settings were not saved.");
+      renderSettings(data.settings);
+      state.settingsLoaded = true;
+      toast(data.message || "Settings saved.", "ok");
+      if ($("scannerGrid")) { state.scannerLoaded = false; loadScanner(); }
+    } catch (err) {
+      toast(`Settings save failed: ${err.message}`, "err");
     }
   }
 
@@ -976,6 +1248,9 @@
       await fetchStatus();
       if (state.view === "terminal") loadTrades();
       if (state.view === "keys") loadKeysStatus();
+      if (state.view === "overview") loadScanner();
+      if (state.view === "terminal") loadCandles();
+      if (state.view === "settings") loadSettings();
       toast("Telemetry synced.", "info");
     });
 
@@ -1016,6 +1291,39 @@
       if (e.target === $("resetModal")) $("resetModal").hidden = true;
     });
     $("confirmResetBtn").addEventListener("click", resetTraderMemory);
+
+    $("btnRefreshScanner").addEventListener("click", loadScanner);
+    $("scannerGrid").addEventListener("click", (event) => {
+      const button = event.target.closest("[data-switch-symbol]");
+      if (button) startTrader(button.dataset.switchSymbol);
+    });
+
+    $("btnRefreshCandles").addEventListener("click", loadCandles);
+    document.querySelectorAll("[data-interval]").forEach((button) => {
+      button.addEventListener("click", () => {
+        state.candleInterval = button.dataset.interval;
+        document.querySelectorAll("[data-interval]").forEach((item) => item.classList.toggle("active", item === button));
+        loadCandles();
+      });
+    });
+
+    $("settingsForm").addEventListener("submit", (event) => {
+      event.preventDefault();
+      saveSettings(readSettingsForm());
+    });
+    $("btnRestoreSettings").addEventListener("click", () => saveSettings({ ...DEFAULT_SETTINGS }));
+    [
+      ["tpPctInput", "tpPctValue", "%"],
+      ["slPctInput", "slPctValue", "%"],
+      ["trailPctInput", "trailPctValue", "%"],
+      ["maxDailyLossInput", "maxDailyLossValue", "%"],
+      ["checkIntervalInput", "checkIntervalValue", " sec"],
+    ].forEach(([inputId, outputId, suffix]) => {
+      $(inputId).addEventListener("input", () => {
+        const digits = inputId === "checkIntervalInput" ? 0 : 2;
+        $(outputId).textContent = `${Number($(inputId).value).toFixed(digits)}${suffix}`;
+      });
+    });
 
     // Terminal filters & sorting
     $("btnRefreshIndicators").addEventListener("click", () => loadIndicators(true));
@@ -1075,6 +1383,7 @@
   document.addEventListener("DOMContentLoaded", () => {
     bindEvents();
     setupChartHover();
+    setupCandlesHover();
     startRealtime();
   });
 })();
