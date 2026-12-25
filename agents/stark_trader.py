@@ -1,4 +1,5 @@
 import json
+import math
 import os
 import sqlite3
 import threading
@@ -566,6 +567,12 @@ def _manage_open_position(symbol, price):
     pnl = calc_unrealized_pnl(position, entry_price, price)
     if pnl > peak_pnl_pct:
         with _lock:
+            if (
+                state["position"] != position
+                or state["symbol"] != symbol
+                or state["opened_at"] != entry_timestamp
+            ):
+                return
             state["peak_pnl_pct"] = pnl
             # Persist peak updates when meaningfully higher so trailing stop survives restarts
             should_persist_peak = (pnl - peak_pnl_pct) >= 0.05 or peak_pnl_pct == 0.0
@@ -583,28 +590,119 @@ def _manage_open_position(symbol, price):
 
     if hit_tp or hit_sl or hit_trail:
         exit_tag = "TP" if hit_tp else ("SL" if hit_sl else "TRAIL")
-        result = "PROFIT" if pnl > 0 else "LOSS"
-        emoji = "✅" if pnl > 0 else "❌"
-        with _lock:
-            state["balance"] += state["balance"] * (pnl / 100.0)
-            new_bal = state["balance"]
-            state["position"] = None
-            state["entry_price"] = 0.0
-            state["peak_pnl_pct"] = 0.0
-            state["entry_reason"] = ""
-            state["entry_strategy"] = ""
-            state["opened_at"] = ""
-            state["last_decision"] = f"CLOSE_{position} ({exit_tag}, {pnl:+.2f}%)"
-            state["last_check_time"] = _now_str()
-            _record_closed_trade(
-                symbol, position, price, result, pnl, f"{entry_reason} [{exit_tag}]",
-                new_bal, entry_price, entry_timestamp,
-            )
-        _log_event(
-            f"{emoji} CLOSED {position} {symbol} @ ${price:.2f} ({exit_tag}) | "
-            f"{result}: {pnl:+.2f}% | Balance: ${new_bal:.2f}",
-            alert=True,
+        _close_open_position(
+            symbol,
+            price,
+            exit_tag,
+            expected_position=position,
+            expected_entry_timestamp=entry_timestamp,
         )
+
+
+def _close_open_position(
+    symbol, price, exit_tag, expected_position=None, expected_entry_timestamp=None
+):
+    """Persist and close the current position once, optionally matching its snapshot."""
+    try:
+        price = float(price)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(price) or price <= 0:
+        return None
+
+    with _lock:
+        position = state["position"]
+        if (
+            position is None
+            or state["symbol"] != symbol
+            or (expected_position is not None and position != expected_position)
+            or (
+                expected_entry_timestamp is not None
+                and state["opened_at"] != expected_entry_timestamp
+            )
+        ):
+            return None
+
+        entry_price = state["entry_price"]
+        entry_timestamp = state["opened_at"]
+        entry_reason = state["entry_reason"]
+        pnl = calc_unrealized_pnl(position, entry_price, price)
+        result = "PROFIT" if pnl > 0 else "LOSS"
+        new_balance = state["balance"] * (1.0 + pnl / 100.0)
+        _record_closed_trade(
+            symbol,
+            position,
+            price,
+            result,
+            pnl,
+            f"{entry_reason} [{exit_tag}]",
+            new_balance,
+            entry_price,
+            entry_timestamp,
+        )
+        state["balance"] = new_balance
+        state["position"] = None
+        state["entry_price"] = 0.0
+        state["peak_pnl_pct"] = 0.0
+        state["entry_reason"] = ""
+        state["entry_strategy"] = ""
+        state["opened_at"] = ""
+        state["last_decision"] = f"CLOSE_{position} ({exit_tag}, {pnl:+.2f}%)"
+        state["last_check_time"] = _now_str()
+
+    emoji = "✅" if pnl > 0 else "❌"
+    _log_event(
+        f"{emoji} CLOSED {position} {symbol} @ ${price:.2f} ({exit_tag}) | "
+        f"{result}: {pnl:+.2f}% | Balance: ${new_balance:.2f}",
+        alert=True,
+    )
+    return {
+        "symbol": symbol,
+        "position": position,
+        "price": price,
+        "pnl_pct": pnl,
+        "balance": new_balance,
+    }
+
+
+def force_close_position():
+    """Close the open paper position at a fresh market price."""
+    _ensure_state_loaded()
+    with _lock:
+        symbol = state["symbol"]
+        position = state["position"]
+        opened_at = state["opened_at"]
+    if position is None:
+        return {"ok": False, "message": "No open position to close."}, 409
+
+    price = get_cached_crypto_price(symbol)
+    try:
+        price = float(price)
+    except (TypeError, ValueError):
+        price = 0.0
+    if not math.isfinite(price) or price <= 0:
+        return {
+            "ok": False,
+            "message": f"Unable to fetch a current price for {symbol}; position remains open.",
+        }, 503
+
+    closed = _close_open_position(
+        symbol,
+        price,
+        "MANUAL",
+        expected_position=position,
+        expected_entry_timestamp=opened_at,
+    )
+    if closed is None:
+        return {"ok": False, "message": "The open position changed before it could be closed."}, 409
+    return {
+        "ok": True,
+        "message": (
+            f"Force-closed {closed['position']} {closed['symbol']} at "
+            f"${closed['price']:.2f} ({closed['pnl_pct']:+.2f}%)."
+        ),
+        **closed,
+    }, 200
 
 
 def _check_entry_signal(symbol, price, now_ts):

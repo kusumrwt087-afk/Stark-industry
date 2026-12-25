@@ -305,6 +305,7 @@
     if (!pos) {
       emptyEl.hidden = false;
       activeEl.hidden = true;
+      $("btnForceClosePosition").disabled = true;
       badge.textContent = "FLAT";
       badge.className = "state-chip chip-idle";
       $("posLastDecision").textContent = `Last check: ${trader.last_decision || "None yet"}`;
@@ -313,6 +314,7 @@
 
     emptyEl.hidden = true;
     activeEl.hidden = false;
+    $("btnForceClosePosition").disabled = false;
     badge.textContent = pos.side;
     badge.className = `state-chip ${pos.side === "LONG" ? "chip-long" : "chip-short"}`;
 
@@ -603,6 +605,30 @@
       await fetchStatus();
     } catch (err) {
       toast(`Pause failed: ${err.message}`, "err");
+    }
+  }
+
+  async function forceClosePosition() {
+    const position = state.status?.trader?.open_position;
+    if (!position) return;
+    const confirmed = window.confirm(
+      `Force close the ${position.side} ${position.symbol} paper position at the current market price?`
+    );
+    if (!confirmed) return;
+
+    const button = $("btnForceClosePosition");
+    button.disabled = true;
+    try {
+      const { ok, data } = await apiJson("/api/trader/force-close", { method: "POST" });
+      toast(data.message || "Unable to force-close position.", ok ? "ok" : "err");
+      if (ok) {
+        await fetchStatus();
+        await loadTrades();
+      }
+    } catch (err) {
+      toast(`Force close failed: ${err.message}`, "err");
+    } finally {
+      button.disabled = !state.status?.trader?.open_position;
     }
   }
 
@@ -1261,6 +1287,7 @@
 
     $("btnStartTrader").addEventListener("click", () => startTrader(state.selectedCoin));
     $("btnStopTrader").addEventListener("click", stopTrader);
+    $("btnForceClosePosition").addEventListener("click", forceClosePosition);
 
     document.querySelectorAll(".coin-pill").forEach((pill) => {
       pill.addEventListener("click", () => {

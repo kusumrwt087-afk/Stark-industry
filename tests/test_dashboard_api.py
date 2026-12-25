@@ -130,6 +130,51 @@ def test_settings_persist_and_reject_invalid_values():
     assert client.post("/api/settings", json={"scanner_symbols": "BTCUSDT,BTCUSDT"}).status_code == 400
 
 
+def test_force_close_records_trade_at_fresh_price(monkeypatch):
+    stark_trader._save_open_position(
+        "BTCUSDT", "LONG", 100.0, 0.0, "test signal", "2026-01-01 12:00:00", "AI"
+    )
+    monkeypatch.setattr(stark_trader, "get_cached_crypto_price", lambda symbol: 102.0)
+
+    response = web_server.app.test_client().post("/api/trader/force-close")
+    payload = response.get_json()
+
+    assert response.status_code == 200
+    assert payload["ok"]
+    assert payload["price"] == 102.0
+    assert payload["pnl_pct"] == 2.0
+    assert stark_trader.state["position"] is None
+    assert stark_trader.state["balance"] == 1020.0
+
+    conn = sqlite3.connect(stark_trader.DB_NAME)
+    try:
+        trade = conn.execute(
+            "SELECT action, price, reason FROM trades ORDER BY id DESC LIMIT 1"
+        ).fetchone()
+        assert trade == ("CLOSE_LONG", 102.0, "test signal [MANUAL]")
+        assert conn.execute("SELECT COUNT(*) FROM open_position").fetchone()[0] == 0
+    finally:
+        conn.close()
+
+
+def test_force_close_rejects_missing_position_and_unavailable_price(monkeypatch):
+    client = web_server.app.test_client()
+    missing = client.post("/api/trader/force-close")
+    assert missing.status_code == 409
+    assert not missing.get_json()["ok"]
+
+    stark_trader._save_open_position(
+        "BTCUSDT", "SHORT", 100.0, 0.0, "test signal", "2026-01-01 12:00:00", "AI"
+    )
+    monkeypatch.setattr(stark_trader, "_loaded_db_path", None)
+    monkeypatch.setattr(stark_trader, "get_cached_crypto_price", lambda symbol: None)
+    unavailable = client.post("/api/trader/force-close")
+
+    assert unavailable.status_code == 503
+    assert stark_trader.state["position"] == "SHORT"
+    assert stark_trader.load_open_position()["position"] == "SHORT"
+
+
 def test_existing_database_trades_table_is_migrated(tmp_path, monkeypatch):
     old_db = tmp_path / "legacy.db"
     conn = sqlite3.connect(old_db)

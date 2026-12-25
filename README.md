@@ -144,6 +144,8 @@ pip install -r requirements.txt
 python3 web_server.py
 ```
 
+Install test dependencies with `pip install -r requirements-dev.txt`, then run the API tests with `python -m pytest`.
+
 Open **`http://localhost:5000`** in your browser (or `http://<your-device-ip>:5000` on your local network). Override the port via the `PORT` environment variable (e.g., `PORT=8080 python3 web_server.py`).
 
 Dashboard views:
@@ -154,6 +156,8 @@ Dashboard views:
 - **Keys Health** — One-click `ai_brain.test_keys()` probe showing masked keys, active model, latency (`ms`), error category, and fallback chains (raw API keys are **never** exposed to the browser).
 
 The dashboard and trader run directly on Python/Flask with no Node/npm build step and no JavaScript CDN dependencies. Public Binance market data is briefly cached to limit requests. Pair switching continues to honor the open-position HTTP 409 guard. `.env` and SQLite database files remain ignored by Git.
+
+The open-position monitor includes a confirmed **Force Close Position** control. It closes the paper position using a fresh server-fetched Binance price, records the realized result in trade history, and remains available while the trader is paused. It does not execute real exchange orders.
 
 ---
 

@@ -835,6 +835,12 @@ def api_trader_stop():
     return jsonify({"ok": True, "message": msg, "running": False})
 
 
+@app.route("/api/trader/force-close", methods=["POST"])
+def api_trader_force_close():
+    result, status_code = stark_trader.force_close_position()
+    return jsonify(result), status_code
+
+
 @app.route("/api/trader/reset", methods=["POST"])
 def api_trader_reset():
     """Reset paper trading database (trades, open position, balance) and event feed."""
