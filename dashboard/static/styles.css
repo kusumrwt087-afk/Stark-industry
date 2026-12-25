@@ -781,6 +781,18 @@ html, body {
   color: var(--text-muted);
 }
 
+.open-positions-list {
+  display: grid;
+  gap: 14px;
+}
+.open-position-card {
+  min-width: 0;
+  padding: 14px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: rgba(6, 10, 18, 0.28);
+}
+
 .pos-hero {
   display: flex;
   align-items: center;

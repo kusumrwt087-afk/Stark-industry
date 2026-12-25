@@ -187,73 +187,19 @@
             <article class="panel glass-card position-panel">
               <div class="panel-head">
                 <div>
-                  <h2 class="panel-title">Live Open Position</h2>
-                  <p class="panel-sub" id="posSubtitle">Real-time TP / SL / Trailing monitor</p>
+                  <h2 class="panel-title">Live Open Positions</h2>
+                  <p class="panel-sub" id="posSubtitle">Per-trade margin, leverage &amp; TP / SL monitor</p>
                 </div>
                 <span class="state-chip chip-idle" id="posSideBadge">FLAT</span>
               </div>
 
               <div id="posEmptyState" class="empty-state">
                 <div class="radar-ring" aria-hidden="true"></div>
-                <p class="empty-title">No Open Position</p>
+                <p class="empty-title">No Open Positions</p>
                 <p class="empty-sub mono" id="posLastDecision">Last check: None yet</p>
               </div>
 
-              <div id="posActiveContent" hidden>
-                <div class="pos-hero">
-                  <div>
-                    <span class="pos-sym mono" id="posSymbol">BTCUSDT</span>
-                    <span class="pos-strat mono" id="posStrategy">AI</span>
-                  </div>
-                  <div class="pos-upnl-wrap">
-                    <span class="pos-upnl mono" id="posUpnlUsd">+$0.00</span>
-                    <span class="pos-upnl-pct mono" id="posUpnlPct">+0.00%</span>
-                  </div>
-                </div>
-
-                <div class="pos-stats">
-                  <div class="pos-kv">
-                    <span class="k">Entry Price</span>
-                    <span class="v mono" id="posEntry">$0.00</span>
-                  </div>
-                  <div class="pos-kv">
-                    <span class="k">Current Price</span>
-                    <span class="v mono" id="posCurrent">$0.00</span>
-                  </div>
-                  <div class="pos-kv">
-                    <span class="k">Peak P&amp;L</span>
-                    <span class="v mono" id="posPeak">+0.00%</span>
-                  </div>
-                  <div class="pos-kv">
-                    <span class="k">Opened</span>
-                    <span class="v mono" id="posOpened">--</span>
-                  </div>
-                </div>
-
-                <div class="tpsl-block">
-                  <div class="tpsl-labels mono">
-                    <span class="text-rose" id="posSlLabel">SL -0.30%</span>
-                    <span class="text-muted">ENTRY</span>
-                    <span class="text-amber" id="posTrailLabel">TRAIL +0.40%</span>
-                    <span class="text-emerald" id="posTpLabel">TP +0.60%</span>
-                  </div>
-                  <div class="tpsl-track">
-                    <div class="tpsl-fill" id="posProgressFill" style="width: 33%"></div>
-                    <span class="tpsl-marker marker-entry" id="posEntryMarker" style="left: 33.3%" title="Entry price"></span>
-                    <span class="tpsl-marker marker-trail" id="posTrailMarker" style="left: 77.8%" title="Trailing stop activates"></span>
-                    <span class="tpsl-pin" id="posPricePin" style="left: 33.3%"></span>
-                  </div>
-                </div>
-
-                <div class="pos-reason">
-                  <span class="k">Entry Reason</span>
-                  <p id="posReason">—</p>
-                </div>
-
-                <button class="btn btn-danger pos-force-close" id="btnForceClosePosition" type="button" disabled>
-                  Force Close Position
-                </button>
-              </div>
+              <div id="openPositionsContainer" class="open-positions-list" hidden></div>
             </article>
           </div>
 
@@ -576,6 +522,21 @@
                 <label class="setting-field">
                   <span class="setting-label">Analysis Interval <output id="checkIntervalValue">60 sec</output></span>
                   <input type="range" id="checkIntervalInput" min="5" max="3600" step="5">
+                </label>
+                <label class="setting-field">
+                  <span class="setting-label">Leverage</span>
+                  <select id="leverageInput" class="input">
+                    <option value="5">5x</option>
+                    <option value="10">10x</option>
+                    <option value="20">20x</option>
+                  </select>
+                </label>
+                <label class="setting-field">
+                  <span class="setting-label">Concurrent Position Limit</span>
+                  <select id="maxOpenPositionsInput" class="input">
+                    <option value="3">3 positions</option>
+                    <option value="4">4 positions</option>
+                  </select>
                 </label>
                 <label class="setting-field setting-field-wide">
                   <span class="setting-label">Scanner Symbols <small>Comma-separated USDT pairs</small></span>

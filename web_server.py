@@ -48,6 +48,7 @@ _SETTING_BOUNDS = {
     "trail_pct": (0.05, 20.0),
     "max_daily_loss_pct": (0.1, 100.0),
     "check_interval_sec": (5, 3600),
+    "max_open_positions": (3, 4),
 }
 
 ROUTE_LABELS = {
@@ -120,7 +121,8 @@ def _load_all_trades_chronological():
     try:
         c = conn.cursor()
         c.execute(
-            "SELECT id, timestamp, symbol, action, price, result, profit, reason "
+            "SELECT id, timestamp, symbol, action, price, result, profit, reason, "
+            "leverage, margin, pnl_usd, entry_price "
             "FROM trades ORDER BY id ASC"
         )
         rows = c.fetchall()
@@ -144,22 +146,29 @@ def _load_all_trades_chronological():
     ]
     enriched = []
     for idx, row in enumerate(rows, start=1):
-        trade_id, ts, symbol, action, exit_price, result, pnl_pct, reason = row
+        (trade_id, ts, symbol, action, exit_price, result, pnl_pct, reason,
+         leverage, margin, pnl_usd, recorded_entry_price) = row
         exit_price = _safe_float(exit_price)
         pnl_pct = _safe_float(pnl_pct)
+        leverage = int(leverage or 1)
+        margin = _safe_float(margin)
         action_str = str(action or "")
         side = "SHORT" if "SHORT" in action_str.upper() else "LONG"
 
         # Approximate entry price from recorded exit price and return %
-        if exit_price > 0 and abs(pnl_pct) < 99.0:
+        if _safe_float(recorded_entry_price) > 0:
+            entry_price = _safe_float(recorded_entry_price)
+        elif exit_price > 0 and abs(pnl_pct / leverage) < 99.0:
             if side == "LONG":
-                entry_price = exit_price / (1.0 + (pnl_pct / 100.0))
+                entry_price = exit_price / (1.0 + (pnl_pct / leverage / 100.0))
             else:
-                entry_price = exit_price / (1.0 - (pnl_pct / 100.0))
+                entry_price = exit_price / (1.0 - (pnl_pct / leverage / 100.0))
         else:
             entry_price = exit_price
 
-        pnl_usd = running_bal * (pnl_pct / 100.0)
+        pnl_usd = _safe_float(pnl_usd, None)
+        if pnl_usd is None:
+            pnl_usd = running_bal * (pnl_pct / 100.0)
         running_bal += pnl_usd
 
         enriched.append(
@@ -174,6 +183,8 @@ def _load_all_trades_chronological():
                 "exit_price": round(exit_price, 6),
                 "pnl_pct": round(pnl_pct, 4),
                 "pnl_usd": round(pnl_usd, 2),
+                "leverage": leverage,
+                "margin": round(margin, 2),
                 "balance_after": round(running_bal, 2),
                 "result": str(result or ""),
                 "reason": str(reason or ""),
@@ -221,16 +232,15 @@ def _compute_stats(enriched_trades):
     }
 
 
-def _build_open_position_payload(snap):
+def _build_open_position_payload(snap, current_price=None):
     pos = snap["position"]
-    if not pos:
-        return None
     ep = snap["entry_price"]
-    lp = snap["last_price"] if snap["last_price"] > 0 else ep
-    bal = snap["balance"]
+    lp = current_price if current_price and current_price > 0 else ep
     peak = snap["peak_pnl_pct"]
     upnl_pct = stark_trader.calc_unrealized_pnl(pos, ep, lp) if lp > 0 else 0.0
-    upnl_usd = bal * (upnl_pct / 100.0)
+    margin = float(snap["margin"])
+    leverage = int(snap["leverage"])
+    upnl_usd = margin * (upnl_pct / 100.0) * leverage
 
     settings = stark_trader.get_settings()
     tp_pct = float(settings["tp_pct"])
@@ -259,6 +269,10 @@ def _build_open_position_payload(snap):
         "current_price": round(lp, 6),
         "unrealized_pnl_pct": round(upnl_pct, 2),
         "unrealized_pnl_usd": round(upnl_usd, 2),
+        "return_on_margin_pct": round(upnl_pct * leverage, 2),
+        "margin": round(margin, 2),
+        "leverage": leverage,
+        "notional": round(margin * leverage, 2),
         "peak_pnl_pct": round(peak, 2),
         "tp_pct": tp_pct,
         "sl_pct": sl_pct,
@@ -287,10 +301,25 @@ def _get_trader_snapshot():
             "entry_reason": stark_trader.state["entry_reason"],
             "entry_strategy": stark_trader.state["entry_strategy"],
             "opened_at": stark_trader.state["opened_at"],
-            "last_price": float(stark_trader.state["last_price"]),
+            "last_price": float(position["entry_price"]),
             "strategy_mode": stark_trader.state["strategy_mode"],
             "last_decision": stark_trader.state["last_decision"],
             "last_check_time": stark_trader.state["last_check_time"],
+            "positions": [
+                {
+                    "symbol": position["symbol"],
+                    "position": position["position"],
+                    "entry_price": float(position["entry_price"]),
+                    "peak_pnl_pct": float(position["peak_pnl_pct"]),
+                    "entry_reason": position["entry_reason"],
+                    "entry_strategy": position["strategy"],
+                    "opened_at": position["opened_at"],
+                    "leverage": int(position["leverage"]),
+                    "margin": float(position["margin"]),
+                    "last_price": float(stark_trader.state["last_price"]),
+                }
+                for position in stark_trader.state["positions"].values()
+            ],
         }
         raw_events = list(stark_trader._events)[-30:]
     return snap, raw_events
@@ -300,6 +329,14 @@ def _build_status_payload():
     ai_status = ai_brain.status()
     snap, raw_events = _get_trader_snapshot()
     settings = stark_trader.get_settings()
+    active_positions = []
+    for position in snap["positions"]:
+        live_price = stark_trader.get_cached_crypto_price(position["symbol"])
+        if live_price:
+            position["last_price"] = float(live_price)
+        active_positions.append(
+            _build_open_position_payload(position, position["last_price"])
+        )
     live_price = stark_trader.get_cached_crypto_price(snap["symbol"])
     if live_price:
         snap["last_price"] = float(live_price)
@@ -339,7 +376,10 @@ def _build_status_payload():
             "stop_loss_pct": -float(settings["sl_pct"]),
             "trailing_activate_pct": float(settings["trail_pct"]),
             "trailing_drop_ratio": float(stark_trader.TRAILING_DROP_RATIO),
-            "open_position": _build_open_position_payload(snap),
+            "open_position": active_positions[0] if active_positions else None,
+            "active_positions": active_positions,
+            "max_open_positions": int(settings["max_open_positions"]),
+            "leverage": int(settings["leverage"]),
         },
         "stats": stats,
         "equity_curve": curve,
@@ -705,10 +745,10 @@ def api_trader_candles():
                 "FROM trades WHERE symbol = ? ORDER BY id DESC LIMIT 100",
                 (symbol,),
             ).fetchall()
-            open_row = conn.execute(
+            open_rows = conn.execute(
                 "SELECT position, entry_price, opened_at FROM open_position WHERE symbol = ?",
                 (symbol,),
-            ).fetchone()
+            ).fetchall()
         finally:
             conn.close()
         for closed_at, action, price, entry_price, entry_at in rows:
@@ -730,8 +770,7 @@ def api_trader_candles():
                         "side": "LONG" if "LONG" in action else "SHORT",
                         "price": float(marker_price),
                     })
-        if open_row:
-            side, entry_price, entry_at = open_row
+        for side, entry_price, entry_at in open_rows:
             try:
                 marker_ms = int(datetime.fromisoformat(entry_at).timestamp() * 1000)
                 if start <= marker_ms < end:
@@ -770,7 +809,7 @@ def api_settings_post():
     body = request.get_json(silent=True)
     if not isinstance(body, dict) or not body:
         return jsonify({"ok": False, "error": "A non-empty JSON settings object is required."}), 400
-    allowed = set(_SETTING_BOUNDS) | {"scanner_symbols"}
+    allowed = set(_SETTING_BOUNDS) | {"scanner_symbols", "leverage"}
     unknown = set(body) - allowed
     if unknown:
         return jsonify({"ok": False, "error": f"Unknown setting(s): {', '.join(sorted(unknown))}"}), 400
@@ -791,12 +830,19 @@ def api_settings_post():
         if isinstance(value, bool) or not isinstance(value, (int, float)):
             return jsonify({"ok": False, "error": f"{key} must be numeric."}), 400
         numeric = float(value)
+        if key == "leverage":
+            if not numeric.is_integer() or int(numeric) not in (5, 10, 20):
+                return jsonify({"ok": False, "error": "leverage must be 5, 10, or 20."}), 400
+            settings[key] = int(numeric)
+            continue
         low, high = _SETTING_BOUNDS[key]
         if not math.isfinite(numeric) or not low <= numeric <= high:
             return jsonify({"ok": False, "error": f"{key} must be between {low} and {high}."}), 400
-        if key == "check_interval_sec" and not numeric.is_integer():
-            return jsonify({"ok": False, "error": "check_interval_sec must be a whole number."}), 400
-        settings[key] = int(numeric) if key == "check_interval_sec" else numeric
+        if key in ("check_interval_sec", "max_open_positions") and not numeric.is_integer():
+            return jsonify({"ok": False, "error": f"{key} must be a whole number."}), 400
+        settings[key] = (
+            int(numeric) if key in ("check_interval_sec", "max_open_positions") else numeric
+        )
     stark_trader.save_settings(settings)
     with _market_cache_lock:
         _market_cache.pop("scanner", None)
@@ -837,7 +883,9 @@ def api_trader_stop():
 
 @app.route("/api/trader/force-close", methods=["POST"])
 def api_trader_force_close():
-    result, status_code = stark_trader.force_close_position()
+    body = request.get_json(silent=True) or {}
+    symbol = str(body.get("symbol", "")).strip().upper() or None
+    result, status_code = stark_trader.force_close_position(symbol)
     return jsonify(result), status_code
 
 
@@ -848,16 +896,13 @@ def api_trader_reset():
     with stark_trader._lock:
         stark_trader.state["running"] = False
         stark_trader.state["balance"] = float(stark_trader.INITIAL_BALANCE)
-        stark_trader.state["position"] = None
-        stark_trader.state["entry_price"] = 0.0
-        stark_trader.state["peak_pnl_pct"] = 0.0
-        stark_trader.state["entry_reason"] = ""
-        stark_trader.state["entry_strategy"] = ""
-        stark_trader.state["opened_at"] = ""
+        stark_trader.state["positions"] = {}
+        stark_trader._sync_legacy_position_state_locked()
         stark_trader.state["strategy_mode"] = "IDLE"
         stark_trader.state["last_decision"] = "None yet"
         stark_trader.state["last_check_time"] = ""
         stark_trader.state["last_ai_check_ts"] = 0.0
+        stark_trader.state["last_symbol_check_ts"] = {}
         stark_trader._events.clear()
         stark_trader._pending_alerts.clear()
 

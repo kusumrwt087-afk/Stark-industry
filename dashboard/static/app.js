@@ -297,15 +297,14 @@
   }
 
   function renderOpenPosition(trader) {
-    const pos = trader.open_position;
+    const positions = trader.active_positions || (trader.open_position ? [trader.open_position] : []);
     const emptyEl = $("posEmptyState");
-    const activeEl = $("posActiveContent");
+    const activeEl = $("openPositionsContainer");
     const badge = $("posSideBadge");
 
-    if (!pos) {
+    if (!positions.length) {
       emptyEl.hidden = false;
       activeEl.hidden = true;
-      $("btnForceClosePosition").disabled = true;
       badge.textContent = "FLAT";
       badge.className = "state-chip chip-idle";
       $("posLastDecision").textContent = `Last check: ${trader.last_decision || "None yet"}`;
@@ -314,31 +313,32 @@
 
     emptyEl.hidden = true;
     activeEl.hidden = false;
-    $("btnForceClosePosition").disabled = false;
-    badge.textContent = pos.side;
-    badge.className = `state-chip ${pos.side === "LONG" ? "chip-long" : "chip-short"}`;
-
-    $("posSymbol").textContent = pos.symbol;
-    $("posStrategy").textContent = pos.strategy || "AI";
-    const posColor = pos.unrealized_pnl_pct > 0 ? "text-emerald" : pos.unrealized_pnl_pct < 0 ? "text-rose" : "";
-    $("posUpnlUsd").textContent = fmtUsd(pos.unrealized_pnl_usd, true);
-    $("posUpnlUsd").className = `pos-upnl mono ${posColor}`;
-    $("posUpnlPct").textContent = fmtPct(pos.unrealized_pnl_pct);
-    $("posUpnlPct").className = `pos-upnl-pct mono ${posColor}`;
-
-    $("posEntry").textContent = fmtPrice(pos.entry_price);
-    $("posCurrent").textContent = fmtPrice(pos.current_price);
-    $("posPeak").textContent = fmtPct(pos.peak_pnl_pct);
-    $("posOpened").textContent = (pos.opened_at || "--").slice(11, 19) || "--";
-
-    $("posSlLabel").textContent = `SL ${fmtPct(pos.sl_pct)}`;
-    $("posTrailLabel").textContent = `TRAIL ${fmtPct(pos.trailing_activate_pct)}`;
-    $("posTpLabel").textContent = `TP ${fmtPct(pos.tp_pct)}`;
-    $("posProgressFill").style.width = `${pos.progress_pct}%`;
-    $("posEntryMarker").style.left = `${pos.entry_marker_pct}%`;
-    $("posTrailMarker").style.left = `${pos.trail_marker_pct}%`;
-    $("posPricePin").style.left = `${pos.progress_pct}%`;
-    $("posReason").textContent = pos.entry_reason || "—";
+    badge.textContent = `${positions.length}/${trader.max_open_positions || 4}`;
+    badge.className = "state-chip chip-long";
+    activeEl.innerHTML = positions.map((pos) => {
+      const posColor = pos.unrealized_pnl_usd > 0 ? "text-emerald" : pos.unrealized_pnl_usd < 0 ? "text-rose" : "";
+      return `<article class="open-position-card">
+        <div class="pos-hero">
+          <div>
+            <span class="pos-sym mono">${escHtml(pos.symbol)}</span>
+            <span class="state-chip ${pos.side === "LONG" ? "chip-long" : "chip-short"}">${escHtml(pos.side)}</span>
+            <span class="pos-strat mono">${escHtml(pos.strategy || "AI")}</span>
+          </div>
+          <div class="pos-upnl-wrap">
+            <span class="pos-upnl mono ${posColor}">${fmtUsd(pos.unrealized_pnl_usd, true)}</span>
+            <span class="pos-upnl-pct mono ${posColor}">${fmtPct(pos.return_on_margin_pct)} ROI</span>
+          </div>
+        </div>
+        <div class="pos-stats">
+          <div class="pos-kv"><span class="k">Entry / Current</span><span class="v mono">${fmtPrice(pos.entry_price)} / ${fmtPrice(pos.current_price)}</span></div>
+          <div class="pos-kv"><span class="k">Margin / Notional</span><span class="v mono">${fmtUsd(pos.margin)} / ${fmtUsd(pos.notional)}</span></div>
+          <div class="pos-kv"><span class="k">Leverage</span><span class="v mono">${pos.leverage}x</span></div>
+          <div class="pos-kv"><span class="k">Market P&amp;L / Peak</span><span class="v mono">${fmtPct(pos.unrealized_pnl_pct)} / ${fmtPct(pos.peak_pnl_pct)}</span></div>
+        </div>
+        <div class="pos-reason"><span class="k">Entry Reason</span><p>${escHtml(pos.entry_reason || "—")}</p></div>
+        <button class="btn btn-danger pos-force-close" type="button" data-force-close-symbol="${escHtml(pos.symbol)}">Force Close ${escHtml(pos.symbol)}</button>
+      </article>`;
+    }).join("");
   }
 
   /* ================= Equity Curve Canvas Chart ================= */
@@ -608,18 +608,20 @@
     }
   }
 
-  async function forceClosePosition() {
-    const position = state.status?.trader?.open_position;
+  async function forceClosePosition(symbol, button) {
+    const position = state.status?.trader?.active_positions?.find((item) => item.symbol === symbol);
     if (!position) return;
     const confirmed = window.confirm(
       `Force close the ${position.side} ${position.symbol} paper position at the current market price?`
     );
     if (!confirmed) return;
 
-    const button = $("btnForceClosePosition");
     button.disabled = true;
     try {
-      const { ok, data } = await apiJson("/api/trader/force-close", { method: "POST" });
+      const { ok, data } = await apiJson("/api/trader/force-close", {
+        method: "POST",
+        body: JSON.stringify({ symbol }),
+      });
       toast(data.message || "Unable to force-close position.", ok ? "ok" : "err");
       if (ok) {
         await fetchStatus();
@@ -628,7 +630,7 @@
     } catch (err) {
       toast(`Force close failed: ${err.message}`, "err");
     } finally {
-      button.disabled = !state.status?.trader?.open_position;
+      button.disabled = false;
     }
   }
 
@@ -839,6 +841,8 @@
     max_daily_loss_pct: 3,
     check_interval_sec: 60,
     scanner_symbols: "BTCUSDT,ETHUSDT,SOLUSDT",
+    leverage: 5,
+    max_open_positions: 4,
   };
 
   function renderSettings(settings) {
@@ -854,6 +858,8 @@
       $(outputId).textContent = `${Number(settings[key]).toFixed(key === "check_interval_sec" ? 0 : 2)}${suffix}`;
     });
     $("scannerSymbolsInput").value = settings.scanner_symbols;
+    $("leverageInput").value = String(settings.leverage);
+    $("maxOpenPositionsInput").value = String(settings.max_open_positions);
   }
 
   async function loadSettings() {
@@ -875,6 +881,8 @@
       max_daily_loss_pct: Number($("maxDailyLossInput").value),
       check_interval_sec: Number($("checkIntervalInput").value),
       scanner_symbols: $("scannerSymbolsInput").value,
+      leverage: Number($("leverageInput").value),
+      max_open_positions: Number($("maxOpenPositionsInput").value),
     };
   }
 
@@ -1287,7 +1295,10 @@
 
     $("btnStartTrader").addEventListener("click", () => startTrader(state.selectedCoin));
     $("btnStopTrader").addEventListener("click", stopTrader);
-    $("btnForceClosePosition").addEventListener("click", forceClosePosition);
+    $("openPositionsContainer").addEventListener("click", (event) => {
+      const button = event.target.closest("[data-force-close-symbol]");
+      if (button) forceClosePosition(button.dataset.forceCloseSymbol, button);
+    });
 
     document.querySelectorAll(".coin-pill").forEach((pill) => {
       pill.addEventListener("click", () => {

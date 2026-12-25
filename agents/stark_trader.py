@@ -29,6 +29,8 @@ DEFAULT_SETTINGS = {
     "max_daily_loss_pct": 3.0,
     "check_interval_sec": 60,
     "scanner_symbols": "BTCUSDT,ETHUSDT,SOLUSDT",
+    "leverage": 5,
+    "max_open_positions": 4,
 }
 
 state = {
@@ -36,6 +38,7 @@ state = {
     "symbol": "BTCUSDT",
     "balance": INITIAL_BALANCE,
     "position": None,
+    "positions": {},
     "entry_price": 0.0,
     "peak_pnl_pct": 0.0,
     "entry_reason": "",
@@ -46,6 +49,7 @@ state = {
     "last_decision": "None yet",
     "last_check_time": "",
     "last_ai_check_ts": 0.0,
+    "last_symbol_check_ts": {},
 }
 
 _lock = threading.Lock()
@@ -113,14 +117,16 @@ def init_db():
         ''')
         c.execute('''
             CREATE TABLE IF NOT EXISTS open_position (
-                id INTEGER PRIMARY KEY CHECK (id = 1),
-                symbol TEXT,
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                symbol TEXT NOT NULL UNIQUE,
                 position TEXT,
                 entry_price REAL,
                 peak_pnl_pct REAL,
                 entry_reason TEXT,
                 opened_at TEXT,
-                strategy TEXT
+                strategy TEXT,
+                leverage INTEGER NOT NULL DEFAULT 5,
+                margin REAL NOT NULL DEFAULT 0
             )
         ''')
         c.execute('''
@@ -134,6 +140,48 @@ def init_db():
             c.execute("ALTER TABLE trades ADD COLUMN entry_price REAL")
         if "entry_timestamp" not in columns:
             c.execute("ALTER TABLE trades ADD COLUMN entry_timestamp TEXT")
+        trade_columns = {row[1] for row in c.execute("PRAGMA table_info(trades)")}
+        if "leverage" not in trade_columns:
+            c.execute("ALTER TABLE trades ADD COLUMN leverage INTEGER")
+        if "margin" not in trade_columns:
+            c.execute("ALTER TABLE trades ADD COLUMN margin REAL")
+        if "pnl_usd" not in trade_columns:
+            c.execute("ALTER TABLE trades ADD COLUMN pnl_usd REAL")
+
+        position_columns = {row[1] for row in c.execute("PRAGMA table_info(open_position)")}
+        if "leverage" not in position_columns:
+            c.execute("ALTER TABLE open_position ADD COLUMN leverage INTEGER NOT NULL DEFAULT 5")
+        if "margin" not in position_columns:
+            c.execute("ALTER TABLE open_position ADD COLUMN margin REAL NOT NULL DEFAULT 0")
+        table_sql = c.execute(
+            "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'open_position'"
+        ).fetchone()[0]
+        if "check(id=1)" in "".join(table_sql.lower().split()):
+            c.execute('''
+                CREATE TABLE open_position_multi (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    symbol TEXT NOT NULL UNIQUE,
+                    position TEXT,
+                    entry_price REAL,
+                    peak_pnl_pct REAL,
+                    entry_reason TEXT,
+                    opened_at TEXT,
+                    strategy TEXT,
+                    leverage INTEGER NOT NULL DEFAULT 5,
+                    margin REAL NOT NULL DEFAULT 0
+                )
+            ''')
+            c.execute(
+                "INSERT INTO open_position_multi "
+                "(id, symbol, position, entry_price, peak_pnl_pct, entry_reason, opened_at, "
+                "strategy, leverage, margin) "
+                "SELECT id, symbol, position, entry_price, peak_pnl_pct, entry_reason, opened_at, "
+                "strategy, 1, COALESCE((SELECT value FROM account WHERE key = 'balance'), ?) "
+                "FROM open_position",
+                (INITIAL_BALANCE,),
+            )
+            c.execute("DROP TABLE open_position")
+            c.execute("ALTER TABLE open_position_multi RENAME TO open_position")
         c.executemany(
             "INSERT OR IGNORE INTO settings (key, value) VALUES (?, ?)",
             [(key, str(value)) for key, value in DEFAULT_SETTINGS.items()],
@@ -156,9 +204,10 @@ def get_settings():
     finally:
         conn.close()
     settings = dict(DEFAULT_SETTINGS)
-    for key in ("tp_pct", "sl_pct", "trail_pct", "max_daily_loss_pct", "check_interval_sec"):
+    for key in ("tp_pct", "sl_pct", "trail_pct", "max_daily_loss_pct", "check_interval_sec",
+                "leverage", "max_open_positions"):
         if key in rows:
-            settings[key] = float(rows[key])
+            settings[key] = int(rows[key]) if key in ("leverage", "max_open_positions") else float(rows[key])
     if rows.get("scanner_symbols"):
         settings["scanner_symbols"] = rows["scanner_symbols"]
     return settings
@@ -218,57 +267,78 @@ def save_balance(balance):
         conn.close()
 
 
-def load_open_position():
+def load_open_positions():
     init_db()
     conn = sqlite3.connect(DB_NAME)
     try:
-        c = conn.cursor()
-        c.execute(
-            'SELECT symbol, position, entry_price, peak_pnl_pct, entry_reason, opened_at, strategy '
-            'FROM open_position WHERE id = 1'
+        rows = conn.execute(
+            'SELECT symbol, position, entry_price, peak_pnl_pct, entry_reason, opened_at, strategy, '
+            'leverage, margin FROM open_position ORDER BY id'
         )
-        row = c.fetchone()
-        if not row:
-            return None
         return {
-            "symbol": row[0],
-            "position": row[1],
-            "entry_price": float(row[2]),
-            "peak_pnl_pct": float(row[3] or 0.0),
-            "entry_reason": row[4] or "",
-            "opened_at": row[5] or "",
-            "strategy": row[6] or "AI",
+            row[0]: {
+                "symbol": row[0],
+                "position": row[1],
+                "entry_price": float(row[2]),
+                "peak_pnl_pct": float(row[3] or 0.0),
+                "entry_reason": row[4] or "",
+                "opened_at": row[5] or "",
+                "strategy": row[6] or "AI",
+                "leverage": int(row[7] or 5),
+                "margin": float(row[8] or 0.0),
+            }
+            for row in rows
         }
     finally:
         conn.close()
 
 
-def _save_open_position(symbol, position, entry_price, peak_pnl_pct, entry_reason, opened_at, strategy):
+def load_open_position():
+    """Compatibility accessor returning the first active position, if any."""
+    positions = load_open_positions()
+    return next(iter(positions.values()), None)
+
+
+def _save_open_position(
+    symbol, position, entry_price, peak_pnl_pct, entry_reason, opened_at, strategy,
+    leverage=None, margin=None,
+):
     init_db()
+    settings = get_settings()
+    leverage = int(leverage if leverage is not None else settings["leverage"])
+    if margin is None:
+        margin = load_balance() / settings["max_open_positions"]
     conn = sqlite3.connect(DB_NAME)
     try:
         c = conn.cursor()
         c.execute(
             '''
-            INSERT OR REPLACE INTO open_position
-                (id, symbol, position, entry_price, peak_pnl_pct, entry_reason, opened_at, strategy)
-            VALUES (1, ?, ?, ?, ?, ?, ?, ?)
+            INSERT INTO open_position
+                (symbol, position, entry_price, peak_pnl_pct, entry_reason, opened_at, strategy,
+                 leverage, margin)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(symbol) DO UPDATE SET
+                position = excluded.position, entry_price = excluded.entry_price,
+                peak_pnl_pct = excluded.peak_pnl_pct, entry_reason = excluded.entry_reason,
+                opened_at = excluded.opened_at, strategy = excluded.strategy,
+                leverage = excluded.leverage, margin = excluded.margin
             ''',
-            (symbol, position, float(entry_price), float(peak_pnl_pct), entry_reason, opened_at, strategy),
+            (symbol, position, float(entry_price), float(peak_pnl_pct), entry_reason, opened_at,
+             strategy, leverage, float(margin)),
         )
         conn.commit()
     finally:
         conn.close()
 
 
-def _update_open_position_peak(peak_pnl_pct):
+def _update_open_position_peak(symbol, peak_pnl_pct):
     init_db()
     conn = sqlite3.connect(DB_NAME)
     try:
         c = conn.cursor()
         c.execute(
-            'UPDATE open_position SET peak_pnl_pct = ? WHERE id = 1',
-            (float(peak_pnl_pct),),
+            'UPDATE open_position SET peak_pnl_pct = ? WHERE symbol = ?',
+            (float(peak_pnl_pct), symbol),
         )
         conn.commit()
     finally:
@@ -276,7 +346,8 @@ def _update_open_position_peak(peak_pnl_pct):
 
 
 def _record_closed_trade(
-    symbol, position, price, result, pnl, entry_reason, new_balance, entry_price, entry_timestamp
+    symbol, position, price, result, pnl, pnl_usd, margin, leverage, entry_reason, new_balance,
+    entry_price, entry_timestamp,
 ):
     init_db()
     conn = sqlite3.connect(DB_NAME)
@@ -284,50 +355,68 @@ def _record_closed_trade(
         c = conn.cursor()
         c.execute(
             'INSERT INTO trades '
-            '(timestamp, symbol, action, price, result, profit, reason, entry_price, entry_timestamp) '
-            'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
+            '(timestamp, symbol, action, price, result, profit, reason, entry_price, entry_timestamp, '
+            'leverage, margin, pnl_usd) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
             (
                 str(datetime.now()), symbol, f"CLOSE_{position}", float(price), result,
-                float(pnl), entry_reason, float(entry_price), entry_timestamp,
+                float(pnl), entry_reason, float(entry_price), entry_timestamp, int(leverage),
+                float(margin), float(pnl_usd),
             ),
         )
         c.execute(
             'INSERT OR REPLACE INTO account (key, value) VALUES (?, ?)',
             ('balance', float(new_balance)),
         )
-        c.execute('DELETE FROM open_position WHERE id = 1')
+        c.execute('DELETE FROM open_position WHERE symbol = ?', (symbol,))
         conn.commit()
     finally:
         conn.close()
 
 
+def _sync_legacy_position_state_locked():
+    """Keep the former single-position state fields as a view of the first active trade."""
+    active = next(iter(state["positions"].values()), None)
+    if active is None:
+        state.update({
+            "position": None, "entry_price": 0.0, "peak_pnl_pct": 0.0,
+            "entry_reason": "", "entry_strategy": "", "opened_at": "",
+            "leverage": 0, "margin": 0.0,
+        })
+        return
+    state["symbol"] = active["symbol"]
+    state["position"] = active["position"]
+    state["entry_price"] = active["entry_price"]
+    state["peak_pnl_pct"] = active["peak_pnl_pct"]
+    state["entry_reason"] = active["entry_reason"]
+    state["entry_strategy"] = active["strategy"]
+    state["opened_at"] = active["opened_at"]
+    state["leverage"] = active["leverage"]
+    state["margin"] = active["margin"]
+
+
 def _ensure_state_loaded():
-    """Hydrate persisted balance and any open position once per DB path."""
+    """Hydrate persisted balance and all open positions once per DB path."""
     global _loaded_db_path
     with _lock:
         if _loaded_db_path == DB_NAME:
             return
     bal = load_balance()
-    pos_data = load_open_position()
+    pos_data = load_open_positions()
     with _lock:
         if _loaded_db_path == DB_NAME:
             return
         state["balance"] = bal
-        if pos_data:
-            state["symbol"] = pos_data["symbol"]
-            state["position"] = pos_data["position"]
-            state["entry_price"] = pos_data["entry_price"]
-            state["peak_pnl_pct"] = pos_data["peak_pnl_pct"]
-            state["entry_reason"] = pos_data["entry_reason"]
-            state["opened_at"] = pos_data["opened_at"]
-            state["entry_strategy"] = pos_data["strategy"]
-        else:
-            state["position"] = None
-            state["entry_price"] = 0.0
-            state["peak_pnl_pct"] = 0.0
-            state["entry_reason"] = ""
-            state["opened_at"] = ""
-            state["entry_strategy"] = ""
+        settings = get_settings()
+        for active in pos_data.values():
+            if active["margin"] <= 0:
+                active["margin"] = bal / settings["max_open_positions"]
+                _save_open_position(
+                    active["symbol"], active["position"], active["entry_price"],
+                    active["peak_pnl_pct"], active["entry_reason"], active["opened_at"],
+                    active["strategy"], active["leverage"], active["margin"],
+                )
+        state["positions"] = pos_data
+        _sync_legacy_position_state_locked()
         _loaded_db_path = DB_NAME
 
 
@@ -555,29 +644,42 @@ Only BUY or SELL if confidence >= {AI_CONFIDENCE_THRESHOLD}. Otherwise HOLD."""
 
 def _manage_open_position(symbol, price):
     with _lock:
-        position = state["position"]
-        entry_price = state["entry_price"]
-        peak_pnl_pct = state["peak_pnl_pct"]
-        entry_reason = state["entry_reason"]
-        entry_timestamp = state["opened_at"]
-
+        active = state["positions"].get(symbol)
+        if active is None and state["position"] and state["symbol"] == symbol:
+            active = {
+                "symbol": symbol,
+                "position": state["position"],
+                "entry_price": state["entry_price"],
+                "peak_pnl_pct": state["peak_pnl_pct"],
+                "entry_reason": state["entry_reason"],
+                "opened_at": state["opened_at"],
+                "strategy": state["entry_strategy"],
+                "leverage": int(state.get("leverage", 5) or 5),
+                "margin": float(state.get("margin", 0.0) or 0.0),
+            }
+            state["positions"][symbol] = active
+        if active is None:
+            return
+        active = dict(active)
+    position = active["position"]
+    entry_price = active["entry_price"]
+    peak_pnl_pct = active["peak_pnl_pct"]
+    entry_timestamp = active["opened_at"]
     if position is None:
         return
 
     pnl = calc_unrealized_pnl(position, entry_price, price)
     if pnl > peak_pnl_pct:
         with _lock:
-            if (
-                state["position"] != position
-                or state["symbol"] != symbol
-                or state["opened_at"] != entry_timestamp
-            ):
+            current = state["positions"].get(symbol)
+            if current is None or current["opened_at"] != entry_timestamp:
                 return
-            state["peak_pnl_pct"] = pnl
+            current["peak_pnl_pct"] = pnl
+            _sync_legacy_position_state_locked()
             # Persist peak updates when meaningfully higher so trailing stop survives restarts
             should_persist_peak = (pnl - peak_pnl_pct) >= 0.05 or peak_pnl_pct == 0.0
             if should_persist_peak:
-                _update_open_position_peak(pnl)
+                _update_open_position_peak(symbol, pnl)
         peak_pnl_pct = pnl
 
     settings = get_settings()
@@ -602,7 +704,7 @@ def _manage_open_position(symbol, price):
 def _close_open_position(
     symbol, price, exit_tag, expected_position=None, expected_entry_timestamp=None
 ):
-    """Persist and close the current position once, optionally matching its snapshot."""
+    """Persist and close one symbol's position once, optionally matching its snapshot."""
     try:
         price = float(price)
     except (TypeError, ValueError):
@@ -611,49 +713,65 @@ def _close_open_position(
         return None
 
     with _lock:
-        position = state["position"]
+        active = state["positions"].get(symbol)
+        if active is None and state["position"] and state["symbol"] == symbol:
+            active = {
+                "symbol": symbol,
+                "position": state["position"],
+                "entry_price": state["entry_price"],
+                "peak_pnl_pct": state["peak_pnl_pct"],
+                "entry_reason": state["entry_reason"],
+                "opened_at": state["opened_at"],
+                "strategy": state["entry_strategy"],
+                "leverage": int(state.get("leverage", 5) or 5),
+                "margin": float(state.get("margin", 0.0) or 0.0),
+            }
+            state["positions"][symbol] = active
+        position = active["position"] if active else None
         if (
             position is None
-            or state["symbol"] != symbol
             or (expected_position is not None and position != expected_position)
             or (
                 expected_entry_timestamp is not None
-                and state["opened_at"] != expected_entry_timestamp
+                and active["opened_at"] != expected_entry_timestamp
             )
         ):
             return None
 
-        entry_price = state["entry_price"]
-        entry_timestamp = state["opened_at"]
-        entry_reason = state["entry_reason"]
+        entry_price = active["entry_price"]
+        entry_timestamp = active["opened_at"]
+        entry_reason = active["entry_reason"]
+        margin = float(active["margin"])
+        leverage = int(active["leverage"])
         pnl = calc_unrealized_pnl(position, entry_price, price)
-        result = "PROFIT" if pnl > 0 else "LOSS"
-        new_balance = state["balance"] * (1.0 + pnl / 100.0)
+        pnl_usd = margin * (pnl / 100.0) * leverage
+        result = "PROFIT" if pnl_usd > 0 else "LOSS"
+        new_balance = state["balance"] + pnl_usd
         _record_closed_trade(
             symbol,
             position,
             price,
             result,
-            pnl,
+            pnl * leverage,
+            pnl_usd,
+            margin,
+            leverage,
             f"{entry_reason} [{exit_tag}]",
             new_balance,
             entry_price,
             entry_timestamp,
         )
         state["balance"] = new_balance
-        state["position"] = None
-        state["entry_price"] = 0.0
-        state["peak_pnl_pct"] = 0.0
-        state["entry_reason"] = ""
-        state["entry_strategy"] = ""
-        state["opened_at"] = ""
-        state["last_decision"] = f"CLOSE_{position} ({exit_tag}, {pnl:+.2f}%)"
+        del state["positions"][symbol]
+        _sync_legacy_position_state_locked()
+        state["last_decision"] = f"CLOSE_{position} {symbol} ({exit_tag}, {pnl * leverage:+.2f}%)"
         state["last_check_time"] = _now_str()
 
     emoji = "✅" if pnl > 0 else "❌"
     _log_event(
         f"{emoji} CLOSED {position} {symbol} @ ${price:.2f} ({exit_tag}) | "
-        f"{result}: {pnl:+.2f}% | Balance: ${new_balance:.2f}",
+        f"{result}: {pnl * leverage:+.2f}% on margin ${margin:.2f} @ {leverage}x "
+        f"(${pnl_usd:+.2f}) | Balance: ${new_balance:.2f}",
         alert=True,
     )
     return {
@@ -661,18 +779,30 @@ def _close_open_position(
         "position": position,
         "price": price,
         "pnl_pct": pnl,
+        "pnl_usd": pnl_usd,
+        "margin": margin,
+        "leverage": leverage,
         "balance": new_balance,
     }
 
 
-def force_close_position():
-    """Close the open paper position at a fresh market price."""
+def force_close_position(symbol=None):
+    """Close one open paper position at a fresh market price."""
     _ensure_state_loaded()
     with _lock:
-        symbol = state["symbol"]
-        position = state["position"]
-        opened_at = state["opened_at"]
-    if position is None:
+        active_positions = state["positions"]
+        if symbol:
+            active = active_positions.get(symbol.upper())
+        else:
+            active = next(iter(active_positions.values()), None)
+        if active:
+            symbol = active["symbol"]
+            position = active["position"]
+            opened_at = active["opened_at"]
+        else:
+            position = None
+            opened_at = ""
+    if active is None:
         return {"ok": False, "message": "No open position to close."}, 409
 
     price = get_cached_crypto_price(symbol)
@@ -707,13 +837,22 @@ def force_close_position():
 
 def _check_entry_signal(symbol, price, now_ts):
     settings = get_settings()
+    with _lock:
+        if symbol in state["positions"] or len(state["positions"]) >= settings["max_open_positions"]:
+            return
+        last_check = state["last_symbol_check_ts"].get(symbol, 0.0)
+        if now_ts - last_check < settings["check_interval_sec"]:
+            return
+        state["last_symbol_check_ts"][symbol] = now_ts
     conn = sqlite3.connect(DB_NAME)
     try:
         row = conn.execute(
-            "SELECT COALESCE(SUM(profit), 0) FROM trades "
-            "WHERE date(timestamp) = date('now', 'localtime')"
+            "SELECT COALESCE(SUM(CASE WHEN pnl_usd IS NOT NULL THEN pnl_usd "
+            "ELSE profit * ? / 100.0 END), 0) FROM trades "
+            "WHERE date(timestamp) = date('now', 'localtime')",
+            (INITIAL_BALANCE,),
         ).fetchone()
-        daily_pnl_pct = float(row[0] or 0.0)
+        daily_pnl_pct = (float(row[0] or 0.0) / INITIAL_BALANCE) * 100.0
     finally:
         conn.close()
     if daily_pnl_pct <= -settings["max_daily_loss_pct"]:
@@ -729,8 +868,6 @@ def _check_entry_signal(symbol, price, now_ts):
         return
 
     with _lock:
-        if now_ts - state["last_ai_check_ts"] < settings["check_interval_sec"]:
-            return
         state["last_ai_check_ts"] = now_ts
 
     k1m = get_klines(symbol, "1m", 30)
@@ -760,15 +897,30 @@ def _check_entry_signal(symbol, price, now_ts):
         emoji = "🟢" if sig == "BUY" else "🟣"
         opened_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         with _lock:
-            state["position"] = pos
-            state["entry_price"] = price
-            state["peak_pnl_pct"] = 0.0
-            state["entry_reason"] = reason
-            state["entry_strategy"] = source
-            state["opened_at"] = opened_at
-            _save_open_position(symbol, pos, price, 0.0, reason, opened_at, source)
+            if symbol in state["positions"] or len(state["positions"]) >= settings["max_open_positions"]:
+                return
+            reserved_margin = sum(float(active["margin"]) for active in state["positions"].values())
+            slots_left = settings["max_open_positions"] - len(state["positions"])
+            margin = max(0.0, (state["balance"] - reserved_margin) / slots_left)
+            if margin <= 0:
+                _log_event(f"Skipped {symbol}: no unallocated paper-trading margin remains.")
+                return
+            leverage = int(settings["leverage"])
+            active = {
+                "symbol": symbol, "position": pos, "entry_price": float(price),
+                "peak_pnl_pct": 0.0, "entry_reason": reason, "opened_at": opened_at,
+                "strategy": source, "leverage": leverage, "margin": margin,
+            }
+            _save_open_position(
+                symbol, pos, price, 0.0, reason, opened_at, source, leverage, margin,
+            )
+            state["positions"][symbol] = active
+            _sync_legacy_position_state_locked()
+            notional = margin * leverage
         _log_event(
-            f"{emoji} {sig} ({pos}) {symbol} @ ${price:.2f} | {source} Conf: {conf:.0f}% | {reason}",
+            f"{emoji} {sig} ({pos}) {symbol} @ ${price:.2f} | Margin: ${margin:.2f} "
+            f"| Leverage: {leverage}x | Notional: ${notional:.2f} | "
+            f"{source} Conf: {conf:.0f}% | {reason}",
             alert=True,
         )
     else:
@@ -781,24 +933,36 @@ def _run_tick(now_ts=None):
     _ensure_state_loaded()
     with _lock:
         running = state["running"]
-        symbol = state["symbol"]
-        position = state["position"]
+        primary_symbol = state["symbol"]
+        active_symbols = list(state["positions"])
 
     if not running:
         return False
 
-    price = get_crypto_price(symbol)
-    if not price:
-        _log_event(f"Price fetch failed for {symbol}; will retry.")
-        return False
-
-    with _lock:
-        state["last_price"] = price
-
-    if position is not None:
-        _manage_open_position(symbol, price)
-    else:
-        _check_entry_signal(symbol, price, now_ts)
+    settings = get_settings()
+    scanner_symbols = [
+        item.strip().upper() for item in settings["scanner_symbols"].split(",") if item.strip()
+    ]
+    symbols = list(dict.fromkeys([primary_symbol, *scanner_symbols, *active_symbols]))
+    for symbol in symbols:
+        with _lock:
+            if not state["running"]:
+                break
+            if symbol not in state["positions"] and len(state["positions"]) >= settings["max_open_positions"]:
+                continue
+        price = get_crypto_price(symbol)
+        if not price:
+            _log_event(f"Price fetch failed for {symbol}; will retry.")
+            continue
+        with _lock:
+            if symbol == state["symbol"]:
+                state["last_price"] = price
+        with _lock:
+            has_position = symbol in state["positions"]
+        if has_position:
+            _manage_open_position(symbol, price)
+        else:
+            _check_entry_signal(symbol, price, now_ts)
     return True
 
 
@@ -823,27 +987,15 @@ def start(symbol="BTCUSDT"):
     sym = symbol.upper()
     if not sym.endswith("USDT"):
         sym += "USDT"
-    with _lock:
-        if state["position"] is not None and state["symbol"] != sym:
-            return (
-                f"Cannot switch from {state['symbol']} to {sym} while a "
-                f"{state['position']} position is open @ ${state['entry_price']:.2f}. "
-                "Wait for it to close before switching coins."
-            )
     price = get_crypto_price(sym)
     if not price:
         return f"Invalid symbol or network error for '{sym}'."
     with _lock:
-        if state["position"] is not None and state["symbol"] != sym:
-            return (
-                f"Cannot switch from {state['symbol']} to {sym} while a "
-                f"{state['position']} position is open @ ${state['entry_price']:.2f}. "
-                "Wait for it to close before switching coins."
-            )
         state["symbol"] = sym
         state["running"] = True
         state["last_price"] = price
         state["last_ai_check_ts"] = 0.0
+        state["last_symbol_check_ts"].clear()
     _stop_event.clear()
     settings = get_settings()
     if _thread is None or not _thread.is_alive():
@@ -855,9 +1007,10 @@ def start(symbol="BTCUSDT"):
         alert=False,
     )
     return (
-        f"Stark Trader started on {sym} (Current Price: ${price:.2f}) 🚀\n"
+        f"Stark Trader started scanning from {sym} (Current Price: ${price:.2f}) 🚀\n"
         f"Strategy: AI + Technical Indicator Fallback | "
-        f"TP: +{settings['tp_pct']:.2f}% / SL: -{settings['sl_pct']:.2f}%"
+        f"TP: +{settings['tp_pct']:.2f}% / SL: -{settings['sl_pct']:.2f}% | "
+        f"Up to {settings['max_open_positions']} positions at {settings['leverage']}x"
     )
 
 
@@ -874,12 +1027,8 @@ def status(fetch_live=True):
         sym = state["symbol"]
         run = state["running"]
         bal = state["balance"]
-        pos = state["position"]
-        ep = state["entry_price"]
         lp = state["last_price"]
-        peak = state["peak_pnl_pct"]
-        reason = state["entry_reason"]
-        entry_strat = state["entry_strategy"]
+        active_positions = [dict(position) for position in state["positions"].values()]
         strat_mode = state["strategy_mode"]
         last_dec = state["last_decision"]
         last_chk = state["last_check_time"]
@@ -899,21 +1048,32 @@ def status(fetch_live=True):
     else:
         strat_line += f" ({last_dec})"
 
-    if pos is not None:
-        upnl_pct = calc_unrealized_pnl(pos, ep, lp) if lp > 0 else 0.0
-        upnl_usd = bal * (upnl_pct / 100.0)
-        pos_line = (
-            f"Position: {pos} @ ${ep:.2f} | Unrealized P&L: {upnl_pct:+.2f}% (${upnl_usd:+.2f}) | "
-            f"Peak: {peak:+.2f}% | TP: +{settings['tp_pct']:.2f}% / "
-            f"SL: -{settings['sl_pct']:.2f}%"
+    lines = [header, strat_line]
+    if not active_positions:
+        lines.append("Open positions: None")
+    else:
+        lines.append(
+            f"Open positions: {len(active_positions)}/{settings['max_open_positions']} "
+            f"| Default leverage: {settings['leverage']}x"
         )
-        lines = [header, strat_line, pos_line]
-        if reason:
-            tag = f" [{entry_strat}]" if entry_strat else ""
-            lines.append(f"Entry Reason{tag}: {reason}")
-        return "\n".join(lines)
-
-    return f"{header}\n{strat_line}\nPosition: None"
+        for active in active_positions:
+            price = lp if active["symbol"] == sym else active["entry_price"]
+            if fetch_live and active["symbol"] != sym:
+                price = get_cached_crypto_price(active["symbol"]) or active["entry_price"]
+            upnl_pct = calc_unrealized_pnl(
+                active["position"], active["entry_price"], price
+            )
+            upnl_usd = active["margin"] * (upnl_pct / 100.0) * active["leverage"]
+            lines.append(
+                f"{active['symbol']} {active['position']} @ ${active['entry_price']:.2f} | "
+                f"Margin: ${active['margin']:.2f} | Leverage: {active['leverage']}x | "
+                f"Unrealized P&L: {upnl_pct:+.2f}% (${upnl_usd:+.2f})"
+            )
+            if active["entry_reason"]:
+                lines.append(
+                    f"Entry Reason [{active['strategy']}]: {active['entry_reason']}"
+                )
+    return "\n".join(lines)
 
 
 def history(limit=5):

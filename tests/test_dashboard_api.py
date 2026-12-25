@@ -18,6 +18,7 @@ def isolated_database(tmp_path, monkeypatch):
         "symbol": "BTCUSDT",
         "balance": stark_trader.INITIAL_BALANCE,
         "position": None,
+        "positions": {},
         "entry_price": 0.0,
         "peak_pnl_pct": 0.0,
         "entry_reason": "",
@@ -28,6 +29,7 @@ def isolated_database(tmp_path, monkeypatch):
         "last_decision": "None yet",
         "last_check_time": "",
         "last_ai_check_ts": 0.0,
+        "last_symbol_check_ts": {},
     }.items():
         monkeypatch.setitem(stark_trader.state, key, value)
 
@@ -117,6 +119,8 @@ def test_settings_persist_and_reject_invalid_values():
         "max_daily_loss_pct": 4.0,
         "check_interval_sec": 30,
         "scanner_symbols": "BTCUSDT,ETHUSDT,DOGEUSDT",
+        "leverage": 10,
+        "max_open_positions": 3,
     }
 
     saved = client.post("/api/settings", json=values)
@@ -128,6 +132,8 @@ def test_settings_persist_and_reject_invalid_values():
     assert client.post("/api/settings", json={"check_interval_sec": 5.5}).status_code == 400
     assert client.post("/api/settings", json={"unexpected": 1}).status_code == 400
     assert client.post("/api/settings", json={"scanner_symbols": "BTCUSDT,BTCUSDT"}).status_code == 400
+    assert client.post("/api/settings", json={"leverage": 8}).status_code == 400
+    assert client.post("/api/settings", json={"max_open_positions": 2}).status_code == 400
 
 
 def test_force_close_records_trade_at_fresh_price(monkeypatch):
@@ -143,8 +149,9 @@ def test_force_close_records_trade_at_fresh_price(monkeypatch):
     assert payload["ok"]
     assert payload["price"] == 102.0
     assert payload["pnl_pct"] == 2.0
+    assert payload["pnl_usd"] == 25.0
     assert stark_trader.state["position"] is None
-    assert stark_trader.state["balance"] == 1020.0
+    assert stark_trader.state["balance"] == 1025.0
 
     conn = sqlite3.connect(stark_trader.DB_NAME)
     try:
@@ -152,9 +159,17 @@ def test_force_close_records_trade_at_fresh_price(monkeypatch):
             "SELECT action, price, reason FROM trades ORDER BY id DESC LIMIT 1"
         ).fetchone()
         assert trade == ("CLOSE_LONG", 102.0, "test signal [MANUAL]")
+        allocation = conn.execute(
+            "SELECT leverage, margin, pnl_usd FROM trades ORDER BY id DESC LIMIT 1"
+        ).fetchone()
+        assert allocation == (5, 250.0, pytest.approx(25.0))
         assert conn.execute("SELECT COUNT(*) FROM open_position").fetchone()[0] == 0
     finally:
         conn.close()
+    trade_api = client.get("/api/trades").get_json()["trades"][0]
+    assert trade_api["leverage"] == 5
+    assert trade_api["margin"] == 250
+    assert trade_api["pnl_usd"] == pytest.approx(25)
 
 
 def test_force_close_rejects_missing_position_and_unavailable_price(monkeypatch):
@@ -191,6 +206,102 @@ def test_existing_database_trades_table_is_migrated(tmp_path, monkeypatch):
     try:
         columns = {row[1] for row in conn.execute("PRAGMA table_info(trades)")}
         assert {"entry_price", "entry_timestamp"} <= columns
-        assert conn.execute("SELECT COUNT(*) FROM settings").fetchone()[0] == 6
+        assert conn.execute("SELECT COUNT(*) FROM settings").fetchone()[0] == 8
     finally:
         conn.close()
+
+
+def test_legacy_single_position_table_migrates_to_multi_position_schema(tmp_path, monkeypatch):
+    old_db = tmp_path / "legacy-position.db"
+    conn = sqlite3.connect(old_db)
+    conn.executescript(
+        "CREATE TABLE open_position (id INTEGER PRIMARY KEY CHECK (id = 1), "
+        "symbol TEXT, position TEXT, entry_price REAL, peak_pnl_pct REAL, "
+        "entry_reason TEXT, opened_at TEXT, strategy TEXT);"
+        "INSERT INTO open_position VALUES "
+        "(1, 'BTCUSDT', 'LONG', 100, 0, 'legacy', '2026-01-01 12:00:00', 'AI');"
+    )
+    conn.commit()
+    conn.close()
+    monkeypatch.setattr(stark_trader, "DB_NAME", str(old_db))
+
+    stark_trader.init_db()
+    stark_trader._save_open_position(
+        "ETHUSDT", "SHORT", 200, 0, "new", "2026-01-01 12:01:00", "AI", 10, 250
+    )
+
+    conn = sqlite3.connect(old_db)
+    try:
+        rows = conn.execute(
+            "SELECT symbol, leverage, margin FROM open_position ORDER BY symbol"
+        ).fetchall()
+        assert rows == [("BTCUSDT", 1, 1000.0), ("ETHUSDT", 10, 250.0)]
+    finally:
+        conn.close()
+
+
+def test_status_exposes_live_margin_and_leverage_for_each_position(monkeypatch):
+    stark_trader._save_open_position(
+        "BTCUSDT", "LONG", 100, 0, "btc", "2026-01-01 12:00:00", "AI", 10, 250
+    )
+    stark_trader._save_open_position(
+        "ETHUSDT", "SHORT", 200, 0, "eth", "2026-01-01 12:01:00", "AI", 20, 125
+    )
+    prices = {"BTCUSDT": 102, "ETHUSDT": 198}
+    monkeypatch.setattr(
+        stark_trader, "get_cached_crypto_price", lambda symbol: prices.get(symbol)
+    )
+
+    payload = web_server.app.test_client().get("/api/status").get_json()["trader"]
+    assert len(payload["active_positions"]) == 2
+    btc, eth = payload["active_positions"]
+    assert (btc["symbol"], btc["margin"], btc["leverage"], btc["notional"]) == (
+        "BTCUSDT", 250, 10, 2500
+    )
+    assert btc["unrealized_pnl_usd"] == 50
+    assert (eth["symbol"], eth["margin"], eth["leverage"], eth["notional"]) == (
+        "ETHUSDT", 125, 20, 2500
+    )
+    assert eth["unrealized_pnl_usd"] == pytest.approx(25)
+
+
+def test_force_close_targets_only_requested_symbol(monkeypatch):
+    stark_trader._save_open_position(
+        "BTCUSDT", "LONG", 100, 0, "btc", "2026-01-01 12:00:00", "AI", 10, 250
+    )
+    stark_trader._save_open_position(
+        "ETHUSDT", "SHORT", 200, 0, "eth", "2026-01-01 12:01:00", "AI", 10, 250
+    )
+    monkeypatch.setattr(stark_trader, "get_cached_crypto_price", lambda symbol: 102)
+
+    result, status_code = stark_trader.force_close_position("BTCUSDT")
+
+    assert status_code == 200
+    assert result["symbol"] == "BTCUSDT"
+    assert set(stark_trader.load_open_positions()) == {"ETHUSDT"}
+    assert stark_trader.load_balance() == pytest.approx(1050)
+
+
+def test_trading_tick_opens_multiple_distinct_symbol_positions(monkeypatch):
+    stark_trader.save_settings({
+        **stark_trader.get_settings(),
+        "scanner_symbols": "BTCUSDT,ETHUSDT,SOLUSDT,DOGEUSDT",
+        "leverage": 10,
+        "max_open_positions": 4,
+    })
+    stark_trader.state["running"] = True
+    stark_trader.state["symbol"] = "BTCUSDT"
+    monkeypatch.setattr(stark_trader, "get_crypto_price", lambda symbol: 100.0)
+    monkeypatch.setattr(stark_trader, "get_klines", lambda *args: _klines())
+    monkeypatch.setattr(stark_trader, "get_recent_trades", lambda limit: [])
+    monkeypatch.setattr(
+        stark_trader,
+        "evaluate_signal",
+        lambda *args: {"signal": "BUY", "confidence": 90, "reason": "test", "source": "AI"},
+    )
+
+    assert stark_trader._run_tick(now_ts=10_000)
+    positions = stark_trader.load_open_positions()
+    assert set(positions) == {"BTCUSDT", "ETHUSDT", "SOLUSDT", "DOGEUSDT"}
+    assert {item["leverage"] for item in positions.values()} == {10}
+    assert sum(item["margin"] for item in positions.values()) == pytest.approx(1000)

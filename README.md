@@ -149,15 +149,15 @@ Install test dependencies with `pip install -r requirements-dev.txt`, then run t
 Open **`http://localhost:5000`** in your browser (or `http://<your-device-ip>:5000` on your local network). Override the port via the `PORT` environment variable (e.g., `PORT=8080 python3 web_server.py`).
 
 Dashboard views:
-- **Command Center** — Live KPI banner (including a fresh cached price while paused), HiDPI equity curve, open position monitor, quick controls, and a multi-coin opportunity radar for BTC/ETH/SOL plus configured pairs.
+- **Command Center** — Live KPI banner (including a fresh cached price while paused), HiDPI equity curve, multi-position monitor with per-trade margin/leverage and individual force-close controls, quick controls, and a multi-coin opportunity radar.
 - **Live Terminal** — Binance indicators, a pure-canvas 1m/15m candlestick chart with EMA10/EMA20 overlays and available trade markers, sortable SQLite history, and color-coded `AI` / `TECH_FALLBACK` events.
-- **Settings** — SQLite-persisted take-profit, stop-loss, trailing activation, daily loss cap, analysis interval, and scanner pairs, with validated bounds and restore defaults.
+- **Settings** — SQLite-persisted take-profit, stop-loss, trailing activation, daily loss cap, analysis interval, scanner pairs, 5x/10x/20x leverage, and a 3- or 4-position limit.
 - **AI Console** — Interactive chat wired to `core/ai_brain.py` and the Auto-Router with route badges, quick prompt chips, Markdown + copyable code blocks, and Clear Memory.
 - **Keys Health** — One-click `ai_brain.test_keys()` probe showing masked keys, active model, latency (`ms`), error category, and fallback chains (raw API keys are **never** exposed to the browser).
 
-The dashboard and trader run directly on Python/Flask with no Node/npm build step and no JavaScript CDN dependencies. Public Binance market data is briefly cached to limit requests. Pair switching continues to honor the open-position HTTP 409 guard. `.env` and SQLite database files remain ignored by Git.
+The dashboard and trader run directly on Python/Flask with no Node/npm build step and no JavaScript CDN dependencies. Public Binance market data is briefly cached to limit requests. The running trader scans the configured pairs while managing every open position independently. `.env` and SQLite database files remain ignored by Git.
 
-The open-position monitor includes a confirmed **Force Close Position** control. It closes the paper position using a fresh server-fetched Binance price, records the realized result in trade history, and remains available while the trader is paused. It does not execute real exchange orders.
+The open-position monitor includes a confirmed **Force Close** control for each position. It closes only that paper position using a fresh server-fetched Binance price, records realized P&L, margin, and leverage in trade history, and remains available while the trader is paused. It does not execute real exchange orders.
 
 ---
 
@@ -167,7 +167,7 @@ The open-position monitor includes a confirmed **Force Close Position** control.
 
 - **Signals (AI + Technical Fallback):** Evaluates 1m RSI(14), 1m EMA(10/20), 15m EMA(20) trend, 5-bar momentum, and volume ratio every 60 seconds using the AI brain. If AI keys are unavailable, rate-limited, or return invalid JSON, it seamlessly falls back to a rule-based EMA crossover / momentum / RSI strategy (`TECH_FALLBACK`) so autonomous trading never stalls.
 - **Exit rules:** Persisted settings control take-profit, stop-loss, and trailing activation (defaults: `+0.6%`, `-0.3%`, and `+0.4%`; trailing closes after a 50% retrace). The daily realized-loss cap blocks new entries and pauses the trader with an event-feed warning.
-- **Persistence:** Closed trades, paper balance, and **open positions** (including entry price, strategy, reason, and peak P&L) are persisted atomically in `stark_memory.db` (ignored by `.gitignore`) so everything survives restarts.
-- **Settings & scanner:** Validated risk settings and scanner symbol preferences are persisted in the same SQLite database; changes are applied by the running trader without restarting it.
+- **Multi-position paper trading:** Scans configured symbols independently and can hold up to four distinct-symbol positions concurrently (configurable to three or four). Each entry reserves an explicit share of available paper capital; notional exposure is margin multiplied by the selected 5x, 10x, or 20x leverage. Realized and unrealized P&L are calculated against each trade's margin and leverage.
+- **Persistence:** Closed trades, paper balance, and all **open positions** (including per-trade margin, leverage, entry price, strategy, reason, and peak P&L) are persisted in `stark_memory.db` (ignored by `.gitignore`) and survive restarts. Existing single-position databases are migrated automatically.
+- **Settings & scanner:** Validated risk settings, leverage, position limit, and scanner symbol preferences are persisted in SQLite; changes are applied by the running trader without restarting it.
 - **Clean terminal output:** Background alerts are queued and displayed cleanly before the next prompt (and viewable via `trade log`) so active typing is never interrupted.
-- **Safety Guard:** Switching to a different coin while a position is open is blocked until the current position closes.
