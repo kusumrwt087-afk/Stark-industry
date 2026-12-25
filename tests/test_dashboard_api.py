@@ -166,7 +166,7 @@ def test_force_close_records_trade_at_fresh_price(monkeypatch):
         assert conn.execute("SELECT COUNT(*) FROM open_position").fetchone()[0] == 0
     finally:
         conn.close()
-    trade_api = client.get("/api/trades").get_json()["trades"][0]
+    trade_api = web_server.app.test_client().get("/api/trades").get_json()["trades"][0]
     assert trade_api["leverage"] == 5
     assert trade_api["margin"] == 250
     assert trade_api["pnl_usd"] == pytest.approx(25)
