@@ -41,11 +41,11 @@ def test_walk_forward_starts_signals_after_warmup_and_splits_windows():
         slippage_bps=0,
     )
 
-    assert len(result["folds"]) == 3
-    assert [fold["test_candles"] for fold in result["folds"]] == [3, 3, 1]
+    assert len(result["folds"]) == 2
+    assert [fold["test_candles"] for fold in result["folds"]] == [3, 3]
     assert result["aggregate_metrics"]["total_trades"] == 0
     assert result["assumptions"]["warmup_data_is_not_traded"] is True
-    # Each fold begins signal evaluation on its final warm-up candle.
+    # Each fold begins signal evaluation on its first test candle.
     assert seen_lengths[0] == 6
 
 
