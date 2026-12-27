@@ -517,8 +517,103 @@ def _closed_klines(rows, now_ms=None):
     return closed
 
 
-def compute_indicators(k1m, k15m):
-    """Compute indicators only from validated, completed 1m and 15m candles."""
+def _timeframe_trend(rows, period=20):
+    """Return a conservative EMA trend label, or UNKNOWN when history is insufficient."""
+    if not rows or len(rows) < period:
+        return "UNKNOWN"
+    try:
+        closes = [float(row[4]) for row in rows]
+    except (IndexError, TypeError, ValueError, OverflowError):
+        return "UNKNOWN"
+    if not all(math.isfinite(value) and value > 0 for value in closes):
+        return "UNKNOWN"
+    ema = calculate_ema(closes, period)
+    spread = (closes[-1] - ema) / ema if ema > 0 else 0.0
+    if abs(spread) < 0.0005:
+        return "NEUTRAL"
+    return "BULLISH" if spread > 0 else "BEARISH"
+
+
+def _calculate_adx_atr(rows, period=14):
+    """Calculate Wilder ADX and ATR% from OHLC candles; return (None, None) if short."""
+    if not rows or len(rows) < (period * 2 + 1):
+        return None, None
+    try:
+        highs = [float(row[2]) for row in rows]
+        lows = [float(row[3]) for row in rows]
+        closes = [float(row[4]) for row in rows]
+    except (IndexError, TypeError, ValueError, OverflowError):
+        return None, None
+    if not all(math.isfinite(value) and value > 0 for value in highs + lows + closes):
+        return None, None
+
+    true_ranges, plus_dm, minus_dm = [], [], []
+    for index in range(1, len(rows)):
+        up_move = highs[index] - highs[index - 1]
+        down_move = lows[index - 1] - lows[index]
+        true_ranges.append(max(
+            highs[index] - lows[index],
+            abs(highs[index] - closes[index - 1]),
+            abs(lows[index] - closes[index - 1]),
+        ))
+        plus_dm.append(up_move if up_move > down_move and up_move > 0 else 0.0)
+        minus_dm.append(down_move if down_move > up_move and down_move > 0 else 0.0)
+
+    smooth_tr = sum(true_ranges[:period])
+    smooth_plus = sum(plus_dm[:period])
+    smooth_minus = sum(minus_dm[:period])
+    dx_values = []
+    for index in range(period - 1, len(true_ranges)):
+        if index >= period:
+            smooth_tr += true_ranges[index] - smooth_tr / period
+            smooth_plus += plus_dm[index] - smooth_plus / period
+            smooth_minus += minus_dm[index] - smooth_minus / period
+        if smooth_tr <= 0:
+            dx_values.append(0.0)
+            continue
+        plus_di = 100.0 * smooth_plus / smooth_tr
+        minus_di = 100.0 * smooth_minus / smooth_tr
+        denominator = plus_di + minus_di
+        dx_values.append(
+            100.0 * abs(plus_di - minus_di) / denominator if denominator else 0.0
+        )
+
+    if len(dx_values) < period:
+        return None, None
+    adx = sum(dx_values[:period]) / period
+    for dx in dx_values[period:]:
+        adx = ((adx * (period - 1)) + dx) / period
+    atr_pct = (smooth_tr / period) / closes[-1] * 100.0
+    return adx, atr_pct
+
+
+def _mtf_alignment(trend_5m, trend_15m, trend_1h):
+    """Summarize directional agreement without treating neutral/unknown as confirmation."""
+    trends = (trend_5m, trend_15m, trend_1h)
+    if all(value == "BULLISH" for value in trends):
+        return "BULLISH"
+    if all(value == "BEARISH" for value in trends):
+        return "BEARISH"
+    if "UNKNOWN" in trends:
+        return "INCOMPLETE"
+    return "MIXED"
+
+
+def _market_regime(adx, trend_15m, trend_1h):
+    """Classify broad conditions; this is context, not a standalone trade signal."""
+    if adx is None or not math.isfinite(adx):
+        return "UNKNOWN"
+    if adx < 20:
+        return "RANGING"
+    if adx >= 25 and trend_15m == "BULLISH" and trend_1h == "BULLISH":
+        return "TRENDING_UP"
+    if adx >= 25 and trend_15m == "BEARISH" and trend_1h == "BEARISH":
+        return "TRENDING_DOWN"
+    return "TRANSITIONAL"
+
+
+def compute_indicators(k1m, k15m, k5m=None, k1h=None):
+    """Compute validated indicators plus optional 5m/1h context and 15m regime data."""
     if not isinstance(k1m, (list, tuple)) or not isinstance(k15m, (list, tuple)):
         raise ValueError("Kline data must be a sequence of candles")
     if len(k1m) < 21 or len(k15m) < 20:
@@ -563,6 +658,17 @@ def compute_indicators(k1m, k15m):
         "prev_ema20": prev_ema20,
         "ema20_15m": ema20_15m,
         "trend": trend,
+        "trend_5m": _timeframe_trend(k5m),
+        "trend_15m": trend,
+        "trend_1h": _timeframe_trend(k1h),
+        "mtf_alignment": _mtf_alignment(
+            _timeframe_trend(k5m), trend, _timeframe_trend(k1h)
+        ),
+        "adx_15m": _calculate_adx_atr(k15m)[0],
+        "atr_pct_15m": _calculate_adx_atr(k15m)[1],
+        "market_regime": _market_regime(
+            _calculate_adx_atr(k15m)[0], trend, _timeframe_trend(k1h)
+        ),
         "vol_ratio": vol_ratio,
         "momentum_pct": momentum_pct,
         "last_5_closes": [round(x, 2) for x in c1m[-5:]],
@@ -649,6 +755,9 @@ Data:
 - Price: {ind['price']} | 15m Trend: {ind['trend']} (EMA20: {ind['ema20_15m']:.2f})
 - 1m RSI: {ind['rsi']:.2f} | EMA10: {ind['ema10']:.2f} | EMA20: {ind['ema20']:.2f}
 - Vol Ratio: {ind['vol_ratio']:.2f}x | 5-bar Momentum: {ind['momentum_pct']:+.2f}% | Last 5 closes: {ind['last_5_closes']}
+- Multi-timeframe trend: 5m={ind.get('trend_5m', 'UNKNOWN')}, 15m={ind['trend']}, 1h={ind.get('trend_1h', 'UNKNOWN')}
+- MTF alignment: {ind.get('mtf_alignment', 'INCOMPLETE')}
+- Market regime: {ind.get('market_regime', 'UNKNOWN')} | 15m ADX: {ind.get('adx_15m') if ind.get('adx_15m') is not None else 'unavailable'} | 15m ATR: {ind.get('atr_pct_15m') if ind.get('atr_pct_15m') is not None else 'unavailable'}%
 - Recent Trades: {hist_str}
 
 Respond ONLY in valid JSON:
@@ -906,7 +1015,9 @@ def _check_entry_signal(symbol, price, now_ts):
 
     now_ms = int(time.time() * 1000)
     k1m = _closed_klines(get_klines(symbol, "1m", 30), now_ms=now_ms)
+    k5m = _closed_klines(get_klines(symbol, "5m", 30), now_ms=now_ms)
     k15m = _closed_klines(get_klines(symbol, "15m", 30), now_ms=now_ms)
+    k1h = _closed_klines(get_klines(symbol, "1h", 30), now_ms=now_ms)
     if len(k1m) < 21 or len(k15m) < 20:
         _log_event(
             f"Skipped analysis for {symbol}: insufficient completed candle history "
@@ -915,7 +1026,7 @@ def _check_entry_signal(symbol, price, now_ts):
         return
 
     try:
-        ind = compute_indicators(k1m, k15m)
+        ind = compute_indicators(k1m, k15m, k5m=k5m, k1h=k1h)
     except ValueError as exc:
         _log_event(f"Skipped analysis for {symbol}: invalid market data ({exc}).")
         return
