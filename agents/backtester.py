@@ -344,8 +344,8 @@ def run_backtest(
             balance -= entry_fee
             position = {
                 "side": side,
-                "entry_time": next_bar["open_time"],
-                "last_time": next_bar["open_time"],
+                "entry_time": bars[index + 1]["open_time"],
+                "last_time": bars[index + 1]["open_time"],
                 "entry_price": entry_price,
                 "margin": margin,
                 "leverage": leverage,
