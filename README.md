@@ -157,6 +157,13 @@ Dashboard views:
 - **AI Console** — Interactive chat wired to `core/ai_brain.py` and the Auto-Router with route badges, quick prompt chips, Markdown + copyable code blocks, and Clear Memory.
 - **Keys Health** — One-click `ai_brain.test_keys()` probe showing fully masked keys, active model, latency (`ms`), error category, and fallback chains (raw API keys are **never** exposed to the browser).
 
+**Command Center UI upgrades**
+- **System Pulse** summarizes the latest strategy decision, AI key readiness, strategy mode, and last analysis time.
+- **Paper Risk Guard** visualizes open virtual positions against the configured slot limit, leverage, virtual balance, and whether the daily-loss guard has paused new entries.
+- **Market Intelligence** surfaces the existing closed-candle 5m / 15m / 1h trend context, multi-timeframe alignment, market regime, ADX, ATR, technical signal, and its confidence score. It does not generate a new signal or change trader behavior.
+- **Trade CSV export** downloads the currently filtered trade-history rows, including timestamps, prices, P&L, virtual margin, leverage, and exit reason.
+- The new panels use existing read-only status and indicator APIs, remain responsive on small screens, and preserve the dashboard's local-only / paper-trading design.
+
 The dashboard and trader run directly on Python/Flask with no Node/npm build step and no JavaScript CDN dependencies. Public Binance market data is briefly cached to limit requests. The running trader scans the configured pairs while managing every open position independently. `.env` and SQLite database files remain ignored by Git.
 
 The open-position monitor includes a confirmed **Force Close** control for each position. It closes only that paper position using a fresh server-fetched Binance price, records realized P&L, margin, and leverage in trade history, and remains available while the trader is paused. It does not execute real exchange orders.
