@@ -10,12 +10,22 @@ def _rows(count, close_time=True):
     base = 1_700_000_000_000
     for i in range(count):
         price = 100.0 + i * 0.1
-        row = [base + i * 60_000, str(price), str(price + 0.2),
-               str(price - 0.2), str(price), "10"]
+        row = [
+            base + i * 60_000, str(price), str(price + 0.2),
+            str(price - 0.2), str(price), "10",
+        ]
         if close_time:
             row.append(base + i * 60_000 + 59_999)
         rows.append(row)
     return rows
+
+
+def _indicators():
+    return {
+        "price": 100, "trend": "NEUTRAL", "ema20_15m": 100,
+        "rsi": 50, "ema10": 100, "ema20": 100, "vol_ratio": 1,
+        "momentum_pct": 0, "last_5_closes": [100, 100, 100, 100, 100],
+    }
 
 
 def test_closed_klines_excludes_current_candle():
@@ -43,21 +53,31 @@ def test_compute_indicators_rejects_non_finite_market_values():
 
 @pytest.mark.parametrize("confidence", ["NaN", "Infinity", "-Infinity", "-1", "101"])
 def test_invalid_ai_confidence_falls_back_to_technical_signal(monkeypatch, confidence):
-    monkeypatch.setattr(stark_trader.ai_brain, "ask", lambda *args, **kwargs:
-                        json.dumps({"signal": "BUY", "confidence": confidence, "reason": "bad"}))
+    monkeypatch.setattr(
+        stark_trader.ai_brain,
+        "ask",
+        lambda *args, **kwargs: json.dumps({
+            "signal": "BUY", "confidence": confidence, "reason": "bad",
+        }),
+    )
     monkeypatch.setattr(stark_trader, "evaluate_technical_signal", lambda ind: {
         "signal": "HOLD", "confidence": 50, "reason": "safe fallback",
         "source": "TECH_FALLBACK",
     })
-    indicators = {"price": 100, "trend": "NEUTRAL", "ema20_15m": 100, "rsi": 50, "ema10": 100, "ema20": 100, "vol_ratio": 1, "momentum_pct": 0, "last_5_closes": [100, 100, 100, 100, 100]}\n    result = stark_trader.evaluate_signal("BTCUSDT", indicators, [])
+    result = stark_trader.evaluate_signal("BTCUSDT", _indicators(), [])
     assert result["signal"] == "HOLD"
     assert result["source"] == "TECH_FALLBACK"
 
 
 def test_valid_ai_confidence_is_preserved(monkeypatch):
-    monkeypatch.setattr(stark_trader.ai_brain, "ask", lambda *args, **kwargs:
-                        json.dumps({"signal": "BUY", "confidence": 82, "reason": "valid"}))
-    result = stark_trader.evaluate_signal("BTCUSDT", {}, [])
+    monkeypatch.setattr(
+        stark_trader.ai_brain,
+        "ask",
+        lambda *args, **kwargs: json.dumps({
+            "signal": "BUY", "confidence": 82, "reason": "valid",
+        }),
+    )
+    result = stark_trader.evaluate_signal("BTCUSDT", _indicators(), [])
     assert result["signal"] == "BUY"
     assert result["confidence"] == 82
     assert result["source"] == "AI"
