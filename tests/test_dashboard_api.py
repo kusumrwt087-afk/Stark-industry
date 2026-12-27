@@ -491,3 +491,21 @@ def test_trader_reset_clears_daily_entry_pause():
 def test_state_changing_endpoints_reject_wrong_json_types(path, payload):
     response = web_server.app.test_client().post(path, json=payload)
     assert response.status_code == 400
+
+
+
+def test_indicator_api_exposes_multi_timeframe_regime_context(monkeypatch):
+    monkeypatch.setattr(stark_trader, "get_klines", lambda *args: _klines(30))
+    monkeypatch.setattr(
+        stark_trader, "evaluate_technical_signal",
+        lambda indicators: {"signal": "HOLD", "confidence": 50, "reason": "test"},
+    )
+
+    response = web_server.app.test_client().get("/api/trader/indicators?symbol=BTCUSDT")
+    payload = response.get_json()
+
+    assert response.status_code == 200
+    assert payload["indicators"]["trend_5m"] == "BULLISH"
+    assert payload["indicators"]["trend_1h"] == "BULLISH"
+    assert payload["indicators"]["mtf_alignment"] == "BULLISH"
+    assert payload["indicators"]["market_regime"] == "TRENDING_UP"
