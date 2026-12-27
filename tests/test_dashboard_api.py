@@ -374,7 +374,12 @@ def test_ai_signal_rejects_out_of_range_confidence(monkeypatch):
     }
     monkeypatch.setattr(stark_trader, "evaluate_technical_signal", lambda indicators: fallback)
 
-    result = stark_trader.evaluate_signal("BTCUSDT", {"price": 1}, [])
+    indicators = {
+        "price": 1, "trend": "NEUTRAL", "ema20_15m": 1,
+        "rsi": 50, "ema10": 1, "ema20": 1, "vol_ratio": 1,
+        "momentum_pct": 0, "last_5_closes": [1, 1, 1, 1, 1],
+    }
+    result = stark_trader.evaluate_signal("BTCUSDT", indicators, [])
     assert result == fallback
 
 
@@ -387,7 +392,12 @@ def test_ai_signal_rejects_non_finite_confidence(monkeypatch):
     fallback = {"signal": "HOLD", "confidence": 50, "reason": "fallback", "source": "TECH_FALLBACK"}
     monkeypatch.setattr(stark_trader, "evaluate_technical_signal", lambda indicators: fallback)
 
-    assert stark_trader.evaluate_signal("BTCUSDT", {"price": 1}, []) == fallback
+    indicators = {
+        "price": 1, "trend": "NEUTRAL", "ema20_15m": 1,
+        "rsi": 50, "ema10": 1, "ema20": 1, "vol_ratio": 1,
+        "momentum_pct": 0, "last_5_closes": [1, 1, 1, 1, 1],
+    }
+    assert stark_trader.evaluate_signal("BTCUSDT", indicators, []) == fallback
 
 
 def test_trader_rejects_invalid_market_symbols_without_network(monkeypatch):
