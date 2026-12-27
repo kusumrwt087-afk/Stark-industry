@@ -1,3 +1,4 @@
+import base64
 import json
 import sqlite3
 from datetime import datetime
@@ -365,3 +366,74 @@ def test_dashboard_snapshot_uses_each_positions_own_price_context():
     by_symbol = {item["symbol"]: item for item in snap["positions"]}
     assert by_symbol["BTCUSDT"]["last_price"] == 101.0
     assert by_symbol["ETHUSDT"]["last_price"] == 200.0
+
+
+
+def test_dashboard_requires_basic_auth_when_credentials_are_configured(monkeypatch):
+    monkeypatch.setenv("DASHBOARD_USERNAME", "stark-test")
+    monkeypatch.setenv("DASHBOARD_PASSWORD", "test-secret")
+    client = web_server.app.test_client()
+
+    denied = client.get("/api/status")
+    assert denied.status_code == 401
+    assert denied.headers["WWW-Authenticate"].startswith("Basic")
+
+    token = base64.b64encode(b"stark-test:test-secret").decode("ascii")
+    allowed = client.get("/api/status", headers={"Authorization": f"Basic {token}"})
+    assert allowed.status_code == 200
+
+
+def test_dashboard_rejects_cross_origin_state_changes(monkeypatch):
+    monkeypatch.setenv("DASHBOARD_USERNAME", "stark-test")
+    monkeypatch.setenv("DASHBOARD_PASSWORD", "test-secret")
+    token = base64.b64encode(b"stark-test:test-secret").decode("ascii")
+    response = web_server.app.test_client().post(
+        "/api/trader/stop",
+        headers={
+            "Authorization": f"Basic {token}",
+            "Origin": "https://attacker.example",
+        },
+    )
+    assert response.status_code == 403
+    assert response.get_json()["error"] == "Cross-origin request rejected."
+
+
+def test_remote_dashboard_binding_requires_authentication(monkeypatch):
+    monkeypatch.delenv("DASHBOARD_USERNAME", raising=False)
+    monkeypatch.delenv("DASHBOARD_PASSWORD", raising=False)
+    with pytest.raises(RuntimeError, match="without authentication"):
+        web_server._validate_dashboard_host("0.0.0.0")
+
+    monkeypatch.setenv("DASHBOARD_USERNAME", "stark-test")
+    monkeypatch.setenv("DASHBOARD_PASSWORD", "test-secret")
+    web_server._validate_dashboard_host("0.0.0.0")
+
+
+def test_dashboard_rejects_oversized_request_bodies():
+    response = web_server.app.test_client().post(
+        "/api/chat",
+        data="x" * (1024 * 1024 + 1),
+        content_type="application/json",
+    )
+    assert response.status_code == 413
+
+
+def test_dashboard_security_headers_and_non_finite_query_numbers():
+    response = web_server.app.test_client().get("/api/status")
+    assert response.headers["X-Content-Type-Options"] == "nosniff"
+    assert response.headers["X-Frame-Options"] == "SAMEORIGIN"
+    assert response.headers["Referrer-Policy"] == "same-origin"
+    assert web_server._safe_float("NaN", 12.0) == 12.0
+    assert web_server._safe_float("Infinity", 12.0) == 12.0
+
+
+def test_dashboard_rejects_malformed_start_symbol_without_network(monkeypatch):
+    monkeypatch.setattr(
+        stark_trader, "get_crypto_price",
+        lambda symbol: pytest.fail("network must not be called for malformed symbols"),
+    )
+    response = web_server.app.test_client().post(
+        "/api/trader/start", json={"symbol": "BTC/USDT"}
+    )
+    assert response.status_code == 400
+    assert not response.get_json()["ok"]
