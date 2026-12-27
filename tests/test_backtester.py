@@ -208,3 +208,30 @@ def test_backtester_canonicalizes_symbol_and_rejects_punctuation():
     assert result["symbol"] == "BTCUSDT"
     with pytest.raises(ValueError, match="valid base asset"):
         run_backtest(rows, symbol="BTC/USDT", min_history=1, signal_provider=lambda *_: {"signal": "HOLD"})
+
+
+
+def test_new_trailing_peak_only_activates_on_the_following_candle():
+    rows = [
+        candle(0, 100, 100, 100, 100),
+        candle(1, 100, 100.6, 100.2, 100.5),
+        candle(2, 100.5, 100.5, 100.2, 100.3),
+        candle(3, 100.3, 100.3, 100.3, 100.3),
+    ]
+    result = run_backtest(
+        rows,
+        initial_balance=1000,
+        leverage=1,
+        max_open_positions=1,
+        take_profit_pct=5,
+        stop_loss_pct=5,
+        trailing_activation_pct=0.4,
+        trailing_drop_ratio=0.5,
+        fee_rate=0,
+        slippage_bps=0,
+        min_history=1,
+        signal_provider=buy_on_first_bar,
+    )
+    trade = result["trades"][0]
+    assert trade["exit_tag"] == "TRAIL"
+    assert trade["exit_price"] == pytest.approx(100.3)
