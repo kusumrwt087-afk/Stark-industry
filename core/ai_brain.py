@@ -286,13 +286,18 @@ def _call_gemini(key, model, prompt, system_prompt="", json_mode=False, history=
         return _extract_gemini_text(res)
 
 
-def _call_openrouter(key, model, prompt, system_prompt="", temperature=0.3, history=None, timeout=25):
+def _call_openrouter(
+    key, model, prompt, system_prompt="", temperature=0.3,
+    history=None, timeout=25, json_mode=False,
+):
     url = "https://openrouter.ai/api/v1/chat/completions"
     payload = {
         "model": model,
         "messages": _build_openrouter_messages(prompt, system_prompt=system_prompt, history=history),
         "temperature": temperature,
     }
+    if json_mode:
+        payload["response_format"] = {"type": "json_object"}
     req = urllib.request.Request(
         url,
         data=json.dumps(payload).encode("utf-8"),
@@ -393,6 +398,7 @@ def ask(prompt, system_prompt="", temperature=0.3, json_mode=False, history=None
                     system_prompt=system_prompt,
                     temperature=temperature,
                     history=history,
+                    json_mode=json_mode,
                 )
                 if text:
                     with _lock:

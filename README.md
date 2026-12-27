@@ -20,7 +20,7 @@ Multi-agent AI CLI assistant powered by **Gemini** and **OpenRouter** with autom
 ```text
 Stark-industry/
 ├── stark_agent.py          # Interactive CLI entry point + Auto-Router
-├── web_server.py           # Lightweight Flask web dashboard server (0.0.0.0:5000)
+├── web_server.py           # Lightweight Flask dashboard server (localhost by default; authenticated remote access)
 ├── dashboard/
 │   ├── templates/
 │   │   └── index.html      # Single-page Command Center UI (desktop & mobile/Termux)
@@ -45,7 +45,7 @@ Stark-industry/
 ## Setup
 
 ### Prerequisites
-- **Python 3.8+** (`stark_agent.py` CLI uses only the Python standard library; `web_server.py` dashboard uses `flask>=3.0.0`)
+- **Python 3.9+** (`stark_agent.py` CLI uses only the Python standard library; `web_server.py` dashboard uses `flask>=3.0.0`)
 - At least one **Gemini** or **OpenRouter** API key
 
 ### 1. Clone the repository
@@ -146,7 +146,17 @@ python3 web_server.py
 
 Install test dependencies with `pip install -r requirements-dev.txt`, then run the API tests with `python -m pytest`.
 
-Open **`http://localhost:5000`** in your browser (or `http://<your-device-ip>:5000` on your local network). Override the port via the `PORT` environment variable (e.g., `PORT=8080 python3 web_server.py`).
+Open **`http://localhost:5000`** in your browser. The dashboard binds to `127.0.0.1` by default and is intentionally local-only.
+
+To expose it on your local network, configure authentication before starting it:
+
+```bash
+export DASHBOARD_USERNAME="your-username"
+export DASHBOARD_PASSWORD="use-a-long-unique-password"
+HOST=0.0.0.0 python3 web_server.py
+```
+
+Remote binding without both credentials is refused. Keep the dashboard on trusted networks only. Override the port via the `PORT` environment variable (e.g., `PORT=8080 python3 web_server.py`).
 
 Dashboard views:
 - **Command Center** — Live KPI banner (including a fresh cached price while paused), HiDPI equity curve, multi-position monitor with per-trade margin/leverage and individual force-close controls, quick controls, and a multi-coin opportunity radar.
@@ -161,6 +171,33 @@ The open-position monitor includes a confirmed **Force Close** control for each 
 
 ---
 
+## Historical Backtesting (Research Only)
+
+Stark Trader includes a deterministic historical backtester for its **technical fallback** strategy. It does not call the AI provider, require API keys, connect to a trading account, or place orders.
+
+Prepare a CSV containing **closed 1-minute candles** with these column names:
+
+```csv
+open_time,open,high,low,close,volume,close_time
+1700000000000,....,....,....,....,....,1700000059999
+```
+
+Timestamps must be Unix milliseconds in UTC. `close_time` is optional, but recommended so an explicit `--as-of-ms` cutoff can exclude candles that were not yet closed.
+
+Run:
+
+```bash
+python3 scripts/backtest.py candles.csv --symbol BTCUSDT --output backtest-result.json
+```
+
+The runner prints a summary and optionally writes the complete trade list/equity curve to the JSON output. Defaults use a virtual starting balance of $1,000, 5x leverage, four allocation slots, 0.6% take-profit, 0.3% stop-loss, 0.4% trailing activation, and configurable fees/slippage. A single-symbol CSV represents one symbol from the scanner, so allocation slots determine the share of virtual capital assigned to this symbol; the CLI does not simulate the other symbols. Fees default to 0.04% per side and slippage to 2 basis points per side; change these to match the assumptions you want to test.
+
+The engine requires consecutive closed 1-minute candles, uses a signal from a completed candle and enters at the **next candle open**. When price gaps beyond a stop or trailing trigger, it models the fill at the worse candle open. If intrabar ordering is ambiguous, it assumes stop-loss first. Maximum drawdown includes estimated intrabar adverse mark-to-market equity and estimated exit costs. At least 300 one-minute candles are used as warm-up for the 15-minute trend context.
+
+Backtest results are historical simulations, not predictions or guarantees. They can be distorted by data quality, missing candles, liquidity, spread, and execution assumptions. Review out-of-sample periods and keep all testing virtual; this feature is not connected to real-money trading.
+
+---
+
 ## About Stark Trader
 
 > **Disclaimer:** Stark Trader is a **paper-trading simulator** only. It starts with a virtual balance of `$1,000.00`, fetches public Binance market data (no exchange API keys needed), and does **not** execute real orders.
@@ -171,3 +208,8 @@ The open-position monitor includes a confirmed **Force Close** control for each 
 - **Persistence:** Closed trades, paper balance, and all **open positions** (including per-trade margin, leverage, entry price, strategy, reason, and peak P&L) are persisted in `stark_memory.db` (ignored by `.gitignore`) and survive restarts. Existing single-position databases are migrated automatically.
 - **Settings & scanner:** Validated risk settings, leverage, position limit, and scanner symbol preferences are persisted in SQLite; changes are applied by the running trader without restarting it.
 - **Clean terminal output:** Background alerts are queued and displayed cleanly before the next prompt (and viewable via `trade log`) so active typing is never interrupted.
+
+
+## Experimental Omega Helper
+
+`stark_omega_engine.py` is an independent reflection/regime utility. It is not connected to the Stark Trader decision loop and does not change the trading strategy automatically. Its stored scores are reflections, not measured predictive accuracy.

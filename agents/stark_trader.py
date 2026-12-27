@@ -1,10 +1,12 @@
 import json
 import math
 import os
+import re
 import sqlite3
 import threading
 import time
 import urllib.request
+from urllib.parse import urlencode
 from collections import deque
 from datetime import datetime
 from core import ai_brain
@@ -52,7 +54,8 @@ state = {
     "last_symbol_check_ts": {},
 }
 
-_lock = threading.Lock()
+# RLock is required because event logging can occur inside state transitions.
+_lock = threading.RLock()
 _stop_event = threading.Event()
 _thread = None
 _loaded_db_path = None
@@ -435,30 +438,68 @@ def get_recent_trades(limit=5):
         conn.close()
 
 
-def get_crypto_price(symbol):
-    url = f"https://api.binance.com/api/v3/ticker/price?symbol={symbol.upper()}"
-    for _ in range(3):
+def normalize_symbol(symbol):
+    """Normalize a base asset or USDT pair without silently stripping punctuation."""
+    raw = str(symbol or "").strip().upper()
+    if not re.fullmatch(r"[A-Z0-9]{2,15}(?:USDT)?", raw):
+        return None
+    base = raw[:-4] if raw.endswith("USDT") else raw
+    if not base or base == "USDT":
+        return None
+    return f"{base}USDT"
+
+
+def _filter_closed_klines(rows, now_ms=None):
+    """Drop malformed and still-open Binance klines using their inclusive close time."""
+    cutoff = int(time.time() * 1000) if now_ms is None else int(now_ms)
+    closed = []
+    for row in rows if isinstance(rows, list) else []:
+        if not isinstance(row, (list, tuple)) or len(row) < 7:
+            continue
         try:
-            req = urllib.request.Request(url, headers={'User-Agent': 'Mozilla/5.0'})
+            close_time = int(row[6])
+        except (TypeError, ValueError, OverflowError):
+            continue
+        if close_time < cutoff:
+            closed.append(row)
+    return closed
+
+
+def get_crypto_price(symbol):
+    symbol = normalize_symbol(symbol)
+    if not symbol:
+        return None
+    url = "https://api.binance.com/api/v3/ticker/price?" + urlencode({"symbol": symbol})
+    for attempt in range(3):
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": "Stark-Industry/1.2"})
             with urllib.request.urlopen(req, timeout=5) as resp:
-                return float(json.loads(resp.read().decode())['price'])
-        except Exception:
-            time.sleep(1)
+                price = float(json.loads(resp.read().decode("utf-8"))["price"])
+            return price if math.isfinite(price) and price > 0 else None
+        except (OSError, ValueError, TypeError, KeyError, json.JSONDecodeError):
+            if attempt < 2:
+                time.sleep(1)
     return None
 
 
 def get_klines(symbol, interval="1m", limit=30):
-    url = (
-        f"https://api.binance.com/api/v3/klines"
-        f"?symbol={symbol.upper()}&interval={interval}&limit={limit}"
+    symbol = normalize_symbol(symbol)
+    if not symbol:
+        return []
+    if interval not in ("1m", "15m") or isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= 1000:
+        return []
+    url = "https://api.binance.com/api/v3/klines?" + urlencode(
+        {"symbol": symbol, "interval": interval, "limit": limit}
     )
-    for _ in range(3):
+    for attempt in range(3):
         try:
-            req = urllib.request.Request(url, headers={'User-Agent': 'Mozilla/5.0'})
+            req = urllib.request.Request(url, headers={"User-Agent": "Stark-Industry/1.2"})
             with urllib.request.urlopen(req, timeout=5) as resp:
-                return json.loads(resp.read().decode())
-        except Exception:
-            time.sleep(1)
+                rows = json.loads(resp.read().decode("utf-8"))
+            return _filter_closed_klines(rows)
+        except (OSError, ValueError, TypeError, json.JSONDecodeError):
+            if attempt < 2:
+                time.sleep(1)
     return []
 
 
@@ -472,8 +513,12 @@ def calculate_rsi(prices, period=14):
             gains += diff
         else:
             losses -= diff
+    if gains == 0 and losses == 0:
+        return 50.0
     if losses == 0:
         return 100.0
+    if gains == 0:
+        return 0.0
     rs = (gains / period) / (losses / period)
     return 100.0 - (100.0 / (1.0 + rs))
 
@@ -499,10 +544,22 @@ def calc_unrealized_pnl(position, entry_price, current_price):
 
 
 def compute_indicators(k1m, k15m):
-    """Compute technical indicators from 1m and 15m Binance klines."""
-    c1m = [float(k[4]) for k in k1m]
-    v1m = [float(k[5]) for k in k1m]
-    c15m = [float(k[4]) for k in k15m]
+    """Compute indicators from closed 1m and 15m klines with validated inputs."""
+    if not isinstance(k1m, (list, tuple)) or len(k1m) < 21:
+        raise ValueError("At least 21 closed 1-minute candles are required.")
+    if not isinstance(k15m, (list, tuple)) or len(k15m) < 20:
+        raise ValueError("At least 20 closed 15-minute candles are required.")
+    try:
+        c1m = [float(k[4]) for k in k1m]
+        v1m = [float(k[5]) for k in k1m]
+        c15m = [float(k[4]) for k in k15m]
+    except (IndexError, TypeError, ValueError, OverflowError) as exc:
+        raise ValueError("Market candles contain invalid OHLCV values.") from exc
+    if (
+        any(not math.isfinite(value) or value <= 0 for value in c1m + c15m)
+        or any(not math.isfinite(value) or value < 0 for value in v1m)
+    ):
+        raise ValueError("Market candles contain non-finite or out-of-range values.")
 
     price = c1m[-1]
     rsi = calculate_rsi(c1m)
@@ -532,7 +589,8 @@ def compute_indicators(k1m, k15m):
         "trend": trend,
         "vol_ratio": vol_ratio,
         "momentum_pct": momentum_pct,
-        "last_5_closes": [round(x, 2) for x in c1m[-5:]],
+        # Preserve precision: rounding to cents breaks tick direction for low-priced assets.
+        "last_5_closes": [float(x) for x in c1m[-5:]],
     }
 
 
@@ -629,13 +687,15 @@ Only BUY or SELL if confidence >= {AI_CONFIDENCE_THRESHOLD}. Otherwise HOLD."""
         if sig in ("BUY", "SELL", "HOLD"):
             try:
                 conf = float(decision.get("confidence", 0))
-            except Exception:
-                conf = 0.0
+            except (TypeError, ValueError, OverflowError):
+                conf = float("nan")
+            if not math.isfinite(conf) or not 0.0 <= conf <= 100.0:
+                return evaluate_technical_signal(ind)
             reason = str(decision.get("reason", "")).strip() or "AI signal"
             return {
                 "signal": sig,
                 "confidence": conf,
-                "reason": reason,
+                "reason": reason[:240],
                 "source": "AI",
             }
 
@@ -888,6 +948,9 @@ def _check_entry_signal(symbol, price, now_ts):
     threshold = AI_CONFIDENCE_THRESHOLD if source == "AI" else TECH_CONFIDENCE_THRESHOLD
 
     with _lock:
+        # A stop/reset may occur while the AI provider is responding.
+        if not state["running"]:
+            return
         state["strategy_mode"] = source
         state["last_decision"] = f"{sig} (conf {conf:.0f}%)"
         state["last_check_time"] = _now_str()
@@ -897,7 +960,11 @@ def _check_entry_signal(symbol, price, now_ts):
         emoji = "🟢" if sig == "BUY" else "🟣"
         opened_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         with _lock:
-            if symbol in state["positions"] or len(state["positions"]) >= settings["max_open_positions"]:
+            if (
+                not state["running"]
+                or symbol in state["positions"]
+                or len(state["positions"]) >= settings["max_open_positions"]
+            ):
                 return
             reserved_margin = sum(float(active["margin"]) for active in state["positions"].values())
             slots_left = settings["max_open_positions"] - len(state["positions"])
@@ -984,9 +1051,9 @@ def _trading_loop():
 def start(symbol="BTCUSDT"):
     global _thread
     _ensure_state_loaded()
-    sym = symbol.upper()
-    if not sym.endswith("USDT"):
-        sym += "USDT"
+    sym = normalize_symbol(symbol)
+    if not sym:
+        return "Invalid symbol. Use a Binance USDT pair such as BTCUSDT."
     price = get_crypto_price(sym)
     if not price:
         return f"Invalid symbol or network error for '{sym}'."
