@@ -32,7 +32,7 @@ def test_backtest_enters_next_open_and_uses_stop_first_on_ambiguous_bar():
         initial_balance=1000,
         leverage=1,
         max_open_positions=1,
-        take_profit_pct=5.0,
+        take_profit_pct=0.5,
         stop_loss_pct=0.5,
         fee_rate=0,
         slippage_bps=0,
