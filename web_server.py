@@ -986,6 +986,7 @@ def api_trader_reset():
     stark_trader.init_db()
     with stark_trader._lock:
         stark_trader.state["running"] = False
+        stark_trader.state["entries_paused"] = False
         stark_trader.state["balance"] = float(stark_trader.INITIAL_BALANCE)
         stark_trader.state["positions"] = {}
         stark_trader._sync_legacy_position_state_locked()
