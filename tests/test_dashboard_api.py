@@ -474,3 +474,20 @@ def test_trader_reset_clears_daily_entry_pause():
     assert stark_trader.state["running"] is False
     assert stark_trader.state["balance"] == stark_trader.INITIAL_BALANCE
     assert stark_trader.state["positions"] == {}
+
+
+
+@pytest.mark.parametrize(
+    "path,payload",
+    [
+        ("/api/trader/start", ["BTCUSDT"]),
+        ("/api/trader/start", {"symbol": 123}),
+        ("/api/trader/force-close", ["BTCUSDT"]),
+        ("/api/trader/force-close", {"symbol": 123}),
+        ("/api/chat", ["hello"]),
+        ("/api/chat", {"message": {"nested": "value"}}),
+    ],
+)
+def test_state_changing_endpoints_reject_wrong_json_types(path, payload):
+    response = web_server.app.test_client().post(path, json=payload)
+    assert response.status_code == 400
