@@ -69,18 +69,29 @@ def test_invalid_ai_confidence_falls_back_to_technical_signal(monkeypatch, confi
     assert result["source"] == "TECH_FALLBACK"
 
 
-def test_valid_ai_confidence_is_preserved(monkeypatch):
-    monkeypatch.setattr(
-        stark_trader.ai_brain,
-        "ask",
-        lambda *args, **kwargs: json.dumps({
-            "signal": "BUY", "confidence": 82, "reason": "valid",
-        }),
-    )
-    result = stark_trader.evaluate_signal("BTCUSDT", _indicators(), [])
+def test_valid_ai_confidence_is_preserved_and_context_is_sent(monkeypatch):
+    captured = {}
+    def fake_ask(prompt, **kwargs):
+        captured["prompt"] = prompt
+        return json.dumps({"signal": "BUY", "confidence": 82, "reason": "valid"})
+
+    monkeypatch.setattr(stark_trader.ai_brain, "ask", fake_ask)
+    indicators = {
+        **_indicators(),
+        "trend_5m": "BULLISH",
+        "trend_1h": "BEARISH",
+        "mtf_alignment": "MIXED",
+        "market_regime": "TRANSITIONAL",
+        "adx_15m": 27.5,
+        "atr_pct_15m": 0.8,
+    }
+    result = stark_trader.evaluate_signal("BTCUSDT", indicators, [])
     assert result["signal"] == "BUY"
     assert result["confidence"] == 82
     assert result["source"] == "AI"
+    assert "MTF alignment: MIXED" in captured["prompt"]
+    assert "Market regime: TRANSITIONAL" in captured["prompt"]
+    assert "Confidence is a bounded decision score" in captured["prompt"]
 
 
 
