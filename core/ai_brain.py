@@ -97,8 +97,8 @@ def _redact_secret_text(value):
         message = message.replace(secret, "[REDACTED]")
     # Also remove generic bearer-token values if a provider echoes request details.
     message = re.sub(
-        r"(?i)(bearer\\s+)[A-Za-z0-9._~+/=-]{8,}",
-        r"\\1[REDACTED]",
+        r"(?i)(bearer\s+)[A-Za-z0-9._~+/=-]{8,}",
+        r"\1[REDACTED]",
         message,
     )
     return " ".join(message.split())[:220]
