@@ -498,11 +498,44 @@ def calc_unrealized_pnl(position, entry_price, current_price):
     return ((entry_price - current_price) / entry_price) * 100.0
 
 
+def _closed_klines(rows, now_ms=None):
+    """Exclude Binance candles that have not closed yet; keep legacy rows without close_time."""
+    if now_ms is None:
+        now_ms = int(time.time() * 1000)
+    closed = []
+    for row in rows or []:
+        if not isinstance(row, (list, tuple)) or len(row) < 6:
+            continue
+        if len(row) > 6 and row[6] not in (None, ""):
+            try:
+                close_time = int(row[6])
+            except (TypeError, ValueError, OverflowError):
+                continue
+            if close_time >= now_ms:
+                continue
+        closed.append(row)
+    return closed
+
+
 def compute_indicators(k1m, k15m):
-    """Compute technical indicators from 1m and 15m Binance klines."""
-    c1m = [float(k[4]) for k in k1m]
-    v1m = [float(k[5]) for k in k1m]
-    c15m = [float(k[4]) for k in k15m]
+    """Compute indicators only from validated, completed 1m and 15m candles."""
+    if not isinstance(k1m, (list, tuple)) or not isinstance(k15m, (list, tuple)):
+        raise ValueError("Kline data must be a sequence of candles")
+    if len(k1m) < 21 or len(k15m) < 20:
+        raise ValueError("At least 21 one-minute and 20 fifteen-minute candles are required")
+
+    try:
+        c1m = [float(k[4]) for k in k1m]
+        v1m = [float(k[5]) for k in k1m]
+        c15m = [float(k[4]) for k in k15m]
+    except (IndexError, TypeError, ValueError, OverflowError) as exc:
+        raise ValueError("Kline data contains invalid OHLCV values") from exc
+
+    if (
+        not all(math.isfinite(value) and value > 0 for value in c1m + c15m)
+        or not all(math.isfinite(value) and value >= 0 for value in v1m)
+    ):
+        raise ValueError("Kline prices and volumes must be finite and valid")
 
     price = c1m[-1]
     rsi = calculate_rsi(c1m)
@@ -626,19 +659,20 @@ Only BUY or SELL if confidence >= {AI_CONFIDENCE_THRESHOLD}. Otherwise HOLD."""
     decision = ai_brain.parse_json(raw)
     if isinstance(decision, dict):
         sig = str(decision.get("signal", "")).upper().strip()
-        if sig in ("BUY", "SELL", "HOLD"):
-            try:
-                conf = float(decision.get("confidence", 0))
-            except Exception:
-                conf = 0.0
+        try:
+            conf = float(decision.get("confidence", 0))
+        except (TypeError, ValueError, OverflowError):
+            conf = float("nan")
+        if sig in ("BUY", "SELL", "HOLD") and math.isfinite(conf) and 0.0 <= conf <= 100.0:
             reason = str(decision.get("reason", "")).strip() or "AI signal"
             return {
                 "signal": sig,
                 "confidence": conf,
-                "reason": reason,
+                "reason": reason[:240],
                 "source": "AI",
             }
 
+    # Invalid model output must never be treated as a valid high-confidence signal.
     return evaluate_technical_signal(ind)
 
 
@@ -870,13 +904,21 @@ def _check_entry_signal(symbol, price, now_ts):
     with _lock:
         state["last_ai_check_ts"] = now_ts
 
-    k1m = get_klines(symbol, "1m", 30)
-    k15m = get_klines(symbol, "15m", 30)
-    if not k1m or not k15m:
-        _log_event(f"Skipped analysis for {symbol}: unable to fetch Binance klines.")
+    now_ms = int(time.time() * 1000)
+    k1m = _closed_klines(get_klines(symbol, "1m", 30), now_ms=now_ms)
+    k15m = _closed_klines(get_klines(symbol, "15m", 30), now_ms=now_ms)
+    if len(k1m) < 21 or len(k15m) < 20:
+        _log_event(
+            f"Skipped analysis for {symbol}: insufficient completed candle history "
+            f"(1m={len(k1m)}, 15m={len(k15m)})."
+        )
         return
 
-    ind = compute_indicators(k1m, k15m)
+    try:
+        ind = compute_indicators(k1m, k15m)
+    except ValueError as exc:
+        _log_event(f"Skipped analysis for {symbol}: invalid market data ({exc}).")
+        return
     ind["price"] = price
     hist = get_recent_trades(5)
     decision = evaluate_signal(symbol, ind, hist)
