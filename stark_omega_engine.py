@@ -41,8 +41,20 @@ class StarkOmegaMemory:
     def _connect(self):
         return sqlite3.connect(self.db_path, timeout=10)
 
+    @contextmanager
+    def _connection(self):
+        conn = self._connect()
+        try:
+            yield conn
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
+
     def _init_db(self):
-        with self._connect() as conn:
+        with self._connection() as conn:
             conn.execute("""
                 CREATE TABLE IF NOT EXISTS reflections (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -70,7 +82,7 @@ class StarkOmegaMemory:
         if not -1.0 <= score <= 1.0:
             raise ValueError("score must be between -1 and 1")
 
-        with self._connect() as conn:
+        with self._connection() as conn:
             conn.execute(
                 """
                 INSERT INTO reflections
