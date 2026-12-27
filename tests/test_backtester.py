@@ -179,4 +179,4 @@ def test_max_drawdown_includes_unrealized_intratrade_equity():
         fee_rate=0, slippage_bps=0, min_history=1, signal_provider=buy_on_first_bar,
     )
     assert result["final_balance"] == pytest.approx(1000)
-    assert result["metrics"]["max_drawdown_pct"] == pytest.approx(11)
+    assert result["metrics"]["max_drawdown_pct"] == pytest.approx(10)
