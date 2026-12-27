@@ -743,13 +743,28 @@ def api_scanner():
             if normalized and normalized not in symbols:
                 symbols.append(normalized)
         results = []
+        now_ms = int(time.time() * 1000)
         for symbol in symbols:
-            k1m = stark_trader.get_klines(symbol, "1m", 30)
-            k15m = stark_trader.get_klines(symbol, "15m", 30)
-            if not k1m or not k15m:
-                results.append({"symbol": symbol, "ok": False, "error": "Market data unavailable."})
+            k1m = stark_trader._closed_klines(
+                stark_trader.get_klines(symbol, "1m", 30), now_ms=now_ms
+            )
+            k15m = stark_trader._closed_klines(
+                stark_trader.get_klines(symbol, "15m", 30), now_ms=now_ms
+            )
+            if len(k1m) < 21 or len(k15m) < 20:
+                results.append({
+                    "symbol": symbol, "ok": False,
+                    "error": "Insufficient completed market data.",
+                })
                 continue
-            indicators = stark_trader.compute_indicators(k1m, k15m)
+            try:
+                indicators = stark_trader.compute_indicators(k1m, k15m)
+            except ValueError:
+                results.append({
+                    "symbol": symbol, "ok": False,
+                    "error": "Market data failed validation.",
+                })
+                continue
             signal = stark_trader.evaluate_technical_signal(indicators)
             live_price = stark_trader.get_cached_crypto_price(symbol) or indicators["price"]
             results.append({
