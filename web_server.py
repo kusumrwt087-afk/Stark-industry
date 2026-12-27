@@ -8,6 +8,8 @@ Run with:
 
 from collections import deque
 from datetime import datetime
+import hmac
+import ipaddress
 import json
 import math
 import os
@@ -18,6 +20,7 @@ import threading
 import time
 
 from flask import Flask, Response, jsonify, render_template, request
+from urllib.parse import urlsplit
 
 from agents import stark_coder, stark_publisher, stark_trader
 from core import ai_brain
@@ -34,6 +37,8 @@ app = Flask(
     static_folder=STATIC_DIR,
     static_url_path="/static",
 )
+app.config["MAX_CONTENT_LENGTH"] = 1 * 1024 * 1024
+
 
 _chat_lock = threading.Lock()
 _key_test_lock = threading.Lock()
@@ -511,12 +516,69 @@ def _dispatch_chat(text):
     return route, agent_name, source, reply
 
 
+@app.before_request
+def _protect_dashboard():
+    """Require Basic auth when configured and reject cross-origin state changes."""
+    if request.method in {"POST", "PUT", "PATCH", "DELETE"}:
+        origin = request.headers.get("Origin")
+        if origin:
+            try:
+                origin_host = urlsplit(origin).netloc.lower()
+            except ValueError:
+                origin_host = ""
+            if not origin_host or origin_host != request.host.lower():
+                return jsonify({"ok": False, "error": "Cross-origin request rejected."}), 403
+
+    username = os.environ.get("DASHBOARD_USERNAME", "")
+    password = os.environ.get("DASHBOARD_PASSWORD", "")
+    if bool(username) != bool(password):
+        return jsonify({
+            "ok": False,
+            "error": "Dashboard authentication is misconfigured; set both DASHBOARD_USERNAME and DASHBOARD_PASSWORD.",
+        }), 503
+    if not username:
+        return None
+
+    auth = request.authorization
+    supplied_user = auth.username if auth and auth.type.lower() == "basic" else ""
+    supplied_password = auth.password if auth and auth.type.lower() == "basic" else ""
+    if not (
+        hmac.compare_digest(supplied_user or "", username)
+        and hmac.compare_digest(supplied_password or "", password)
+    ):
+        response = jsonify({"ok": False, "error": "Authentication required."})
+        response.status_code = 401
+        response.headers["WWW-Authenticate"] = 'Basic realm="Stark Industry Dashboard"'
+        return response
+    return None
+
+
 @app.after_request
 def _add_security_headers(resp):
     resp.headers["X-Content-Type-Options"] = "nosniff"
     resp.headers["X-Frame-Options"] = "SAMEORIGIN"
+    resp.headers["Referrer-Policy"] = "same-origin"
     resp.headers["Cache-Control"] = "no-store" if request.path.startswith("/api/") else "no-cache"
     return resp
+
+
+def _validate_dashboard_host(host):
+    """Remote binding is disabled unless HTTP Basic credentials are configured."""
+    username = os.environ.get("DASHBOARD_USERNAME", "")
+    password = os.environ.get("DASHBOARD_PASSWORD", "")
+    if bool(username) != bool(password):
+        raise RuntimeError(
+            "Set both DASHBOARD_USERNAME and DASHBOARD_PASSWORD, or unset both."
+        )
+    try:
+        is_loopback = ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        is_loopback = host.lower() == "localhost"
+    if not is_loopback and not (username and password):
+        raise RuntimeError(
+            "Refusing remote dashboard binding without authentication. "
+            "Set DASHBOARD_USERNAME and DASHBOARD_PASSWORD first."
+        )
 
 
 @app.route("/")
@@ -1018,7 +1080,8 @@ def api_keys_test():
 def main():
     stark_trader.init_db()
     stark_trader._ensure_state_loaded()
-    host = os.environ.get("HOST", "0.0.0.0")
+    host = os.environ.get("HOST", "127.0.0.1")
+    _validate_dashboard_host(host)
     port = int(os.environ.get("PORT", "5000"))
     print("==========================================")
     print(f"  ⚡ STARK INDUSTRY v{APP_VERSION} WEB DASHBOARD")
