@@ -68,10 +68,12 @@ ROUTE_LABELS = {
 
 
 def _safe_float(val, default=0.0):
+    """Parse a finite numeric value; reject NaN and infinities at API boundaries."""
     try:
-        return float(val)
-    except Exception:
+        number = float(val)
+    except (TypeError, ValueError, OverflowError):
         return default
+    return number if math.isfinite(number) else default
 
 
 def _parse_event_line(raw_line):
@@ -301,7 +303,7 @@ def _get_trader_snapshot():
             "entry_reason": stark_trader.state["entry_reason"],
             "entry_strategy": stark_trader.state["entry_strategy"],
             "opened_at": stark_trader.state["opened_at"],
-            "last_price": float(positions[0]["entry_price"]) if "positions" in locals() and positions else 0.0,
+            "last_price": float(stark_trader.state["last_price"]),
             "strategy_mode": stark_trader.state["strategy_mode"],
             "last_decision": stark_trader.state["last_decision"],
             "last_check_time": stark_trader.state["last_check_time"],

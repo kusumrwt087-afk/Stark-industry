@@ -631,6 +631,11 @@ Only BUY or SELL if confidence >= {AI_CONFIDENCE_THRESHOLD}. Otherwise HOLD."""
                 conf = float(decision.get("confidence", 0))
             except Exception:
                 conf = 0.0
+            # Treat malformed or out-of-range model confidence as an invalid
+            # decision. Never let NaN, infinity, or values above 100 bypass
+            # the paper trader's confidence gate.
+            if not math.isfinite(conf) or not 0.0 <= conf <= 100.0:
+                return evaluate_technical_signal(ind)
             reason = str(decision.get("reason", "")).strip() or "AI signal"
             return {
                 "signal": sig,
