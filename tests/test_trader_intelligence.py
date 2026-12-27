@@ -81,3 +81,28 @@ def test_valid_ai_confidence_is_preserved(monkeypatch):
     assert result["signal"] == "BUY"
     assert result["confidence"] == 82
     assert result["source"] == "AI"
+
+
+
+def test_adx_and_atr_are_computed_from_valid_trending_ohlc():
+    adx, atr_pct = stark_trader._calculate_adx_atr(_rows(30))
+    assert adx is not None and adx > 25
+    assert atr_pct is not None and atr_pct > 0
+
+
+def test_regime_and_mtf_context_are_exposed_to_signal_engine():
+    result = stark_trader.compute_indicators(
+        _rows(30), _rows(30), k5m=_rows(30), k1h=_rows(30)
+    )
+    assert result["trend_5m"] == "BULLISH"
+    assert result["trend_15m"] == "BULLISH"
+    assert result["trend_1h"] == "BULLISH"
+    assert result["mtf_alignment"] == "BULLISH"
+    assert result["market_regime"] == "TRENDING_UP"
+
+
+def test_missing_higher_timeframe_data_is_marked_incomplete():
+    result = stark_trader.compute_indicators(_rows(30), _rows(30))
+    assert result["trend_5m"] == "UNKNOWN"
+    assert result["trend_1h"] == "UNKNOWN"
+    assert result["mtf_alignment"] == "INCOMPLETE"
