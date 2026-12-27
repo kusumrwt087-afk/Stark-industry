@@ -43,6 +43,7 @@ def test_backtest_enters_next_open_and_uses_stop_first_on_ambiguous_bar():
     assert result["metrics"]["total_trades"] == 1
     trade = result["trades"][0]
     assert trade["entry_price"] == 100
+    assert trade["exit_time"] == rows[1]["close_time"]
     assert trade["exit_tag"] == "SL"
     assert trade["exit_price"] == pytest.approx(99.5)
     assert trade["net_pnl_usd"] == pytest.approx(-5)
