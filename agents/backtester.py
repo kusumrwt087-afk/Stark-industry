@@ -310,7 +310,9 @@ def run_backtest(
                 favorable = _pnl_pct(side, position["entry_price"], bar["low"])
                 adverse = _pnl_pct(side, position["entry_price"], bar["high"])
                 adverse_price = bar["high"]
-            position["peak_pnl_pct"] = max(position["peak_pnl_pct"], favorable)
+            # Use the peak known before this candle for trailing decisions. OHLC data
+            # cannot establish whether the high or low came first inside this bar.
+            prior_peak_pnl_pct = position["peak_pnl_pct"]
 
             # Include open-position adverse mark-to-market in maximum drawdown.
             adverse_fill = _execution_price(adverse_price, side, False, slippage_bps)
@@ -325,9 +327,9 @@ def run_backtest(
 
             stop_hit = adverse <= -stop_loss_pct
             target_hit = favorable >= take_profit_pct
-            trail_level = position["peak_pnl_pct"] * trailing_drop_ratio
+            trail_level = prior_peak_pnl_pct * trailing_drop_ratio
             trail_hit = (
-                position["peak_pnl_pct"] >= trailing_activation_pct
+                prior_peak_pnl_pct >= trailing_activation_pct
                 and adverse <= trail_level
             )
 
@@ -369,6 +371,7 @@ def run_backtest(
                 position = None
                 continue
 
+            position["peak_pnl_pct"] = max(prior_peak_pnl_pct, favorable)
             mark_fill = _execution_price(bar["close"], side, False, slippage_bps)
             mark_pnl = _pnl_pct(side, position["entry_price"], mark_fill)
             drawdown_curve.append(
@@ -431,6 +434,7 @@ def run_backtest(
             "data_continuity": "requires consecutive 1-minute candle open times",
             "drawdown": "includes estimated intrabar adverse mark-to-market equity and exit costs",
             "gap_execution": "stop and trailing stops fill at the candle open when price gaps through the trigger",
+            "trailing_activation": "uses the peak known before each candle to avoid assuming intrabar high-before-low ordering",
             "ai_signals": "not used; default backtest is deterministic technical fallback only",
         },
         "initial_balance": initial_balance,
