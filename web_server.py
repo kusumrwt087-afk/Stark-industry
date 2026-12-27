@@ -673,8 +673,14 @@ def api_trader_indicators():
     k1m = stark_trader._closed_klines(
         stark_trader.get_klines(symbol, "1m", 30), now_ms=now_ms
     )
+    k5m = stark_trader._closed_klines(
+        stark_trader.get_klines(symbol, "5m", 30), now_ms=now_ms
+    )
     k15m = stark_trader._closed_klines(
         stark_trader.get_klines(symbol, "15m", 30), now_ms=now_ms
+    )
+    k1h = stark_trader._closed_klines(
+        stark_trader.get_klines(symbol, "1h", 30), now_ms=now_ms
     )
     if not k1m or not k15m:
         return jsonify(
@@ -686,7 +692,7 @@ def api_trader_indicators():
         )
 
     try:
-        ind = stark_trader.compute_indicators(k1m, k15m)
+        ind = stark_trader.compute_indicators(k1m, k15m, k5m=k5m, k1h=k1h)
     except ValueError as exc:
         return jsonify({"ok": False, "symbol": symbol, "error": str(exc)}), 422
     tech_sig = stark_trader.evaluate_technical_signal(ind)
@@ -702,6 +708,12 @@ def api_trader_indicators():
                 "ema20": round(ind["ema20"], 6),
                 "ema20_15m": round(ind["ema20_15m"], 6),
                 "trend": ind["trend"],
+                "trend_5m": ind["trend_5m"],
+                "trend_1h": ind["trend_1h"],
+                "mtf_alignment": ind["mtf_alignment"],
+                "market_regime": ind["market_regime"],
+                "adx_15m": ind["adx_15m"],
+                "atr_pct_15m": ind["atr_pct_15m"],
                 "vol_ratio": round(ind["vol_ratio"], 2),
                 "momentum_pct": round(ind["momentum_pct"], 3),
                 "last_5_closes": ind["last_5_closes"],
