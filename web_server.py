@@ -307,7 +307,7 @@ def _get_trader_snapshot():
             "entry_reason": stark_trader.state["entry_reason"],
             "entry_strategy": stark_trader.state["entry_strategy"],
             "opened_at": stark_trader.state["opened_at"],
-            "last_price": float(positions[0]["entry_price"]) if "positions" in locals() and positions else 0.0,
+            "last_price": float(stark_trader.state["last_price"]),
             "strategy_mode": stark_trader.state["strategy_mode"],
             "last_decision": stark_trader.state["last_decision"],
             "last_check_time": stark_trader.state["last_check_time"],
@@ -322,7 +322,9 @@ def _get_trader_snapshot():
                     "opened_at": position["opened_at"],
                     "leverage": int(position["leverage"]),
                     "margin": float(position["margin"]),
-                    "last_price": float(stark_trader.state["last_price"]),
+                    # Per-symbol market data is refreshed later; use this position's
+                    # entry price as its own fallback, not the primary pair's last price.
+                    "last_price": float(position["entry_price"]),
                 }
                 for position in stark_trader.state["positions"].values()
             ],
@@ -614,7 +616,9 @@ def api_stream():
 
 @app.route("/api/trades")
 def api_trades():
-    limit = max(1, min(500, int(_safe_float(request.args.get("limit"), 100))))
+    limit = _bounded_query_int("limit", 100, 1, 500)
+    if limit is None:
+        return jsonify({"ok": False, "error": "limit must be an integer from 1 to 500."}), 400
     symbol_f = request.args.get("symbol", "").strip().upper()
     side_f = request.args.get("side", "").strip().upper()
     result_f = request.args.get("result", "").strip().upper()
@@ -639,7 +643,9 @@ def api_trades():
 
 @app.route("/api/events")
 def api_events():
-    limit = max(1, min(100, int(_safe_float(request.args.get("limit"), 30))))
+    limit = _bounded_query_int("limit", 30, 1, 100)
+    if limit is None:
+        return jsonify({"ok": False, "error": "limit must be an integer from 1 to 100."}), 400
     _, raw_events = _get_trader_snapshot()
     parsed = [_parse_event_line(line) for line in reversed(raw_events[-limit:])]
     return jsonify({"events": parsed})
@@ -666,7 +672,10 @@ def api_trader_indicators():
             }
         )
 
-    ind = stark_trader.compute_indicators(k1m, k15m)
+    try:
+        ind = stark_trader.compute_indicators(k1m, k15m)
+    except ValueError as exc:
+        return jsonify({"ok": False, "symbol": symbol, "error": str(exc)}), 502
     tech_sig = stark_trader.evaluate_technical_signal(ind)
     return jsonify(
         {
@@ -700,15 +709,26 @@ def _normalize_market_symbol(raw_symbol):
 
 
 def _cached_market_data(key, ttl, loader):
+    """Use a short cache without holding the global lock during network I/O."""
     now = time.monotonic()
     with _market_cache_lock:
         cached = _market_cache.get(key)
         if cached and now - cached[0] < ttl:
             return cached[1]
-        result = loader()
-        if result is not None:
+
+    result = loader()
+    if result is not None:
+        with _market_cache_lock:
             _market_cache[key] = (time.monotonic(), result)
-        return result
+    return result
+
+
+def _bounded_query_int(name, default, minimum, maximum):
+    raw = request.args.get(name, str(default))
+    if not re.fullmatch(r"[0-9]+", raw or ""):
+        return None
+    value = int(raw)
+    return value if minimum <= value <= maximum else None
 
 
 @app.route("/api/scanner")
@@ -727,7 +747,11 @@ def api_scanner():
             if not k1m or not k15m:
                 results.append({"symbol": symbol, "ok": False, "error": "Market data unavailable."})
                 continue
-            indicators = stark_trader.compute_indicators(k1m, k15m)
+            try:
+                indicators = stark_trader.compute_indicators(k1m, k15m)
+            except (ValueError, TypeError) as exc:
+                results.append({"symbol": symbol, "ok": False, "error": str(exc)})
+                continue
             signal = stark_trader.evaluate_technical_signal(indicators)
             live_price = stark_trader.get_cached_crypto_price(symbol) or indicators["price"]
             results.append({
@@ -919,11 +943,14 @@ def api_settings_post():
 
 @app.route("/api/trader/start", methods=["POST"])
 def api_trader_start():
-    body = request.get_json(silent=True) or {}
-    raw_symbol = str(body.get("symbol", "BTCUSDT")).strip()
-    cleaned = re.sub(r"[^A-Za-z0-9]", "", raw_symbol).upper() or "BTCUSDT"
-    if not cleaned.endswith("USDT"):
-        cleaned += "USDT"
+    body = request.get_json(silent=True)
+    if body is None:
+        body = {}
+    if not isinstance(body, dict):
+        return jsonify({"ok": False, "message": "A JSON object is required."}), 400
+    cleaned = stark_trader.normalize_symbol(body.get("symbol", "BTCUSDT"))
+    if not cleaned:
+        return jsonify({"ok": False, "message": "A valid USDT trading pair is required."}), 400
 
     msg = stark_trader.start(cleaned)
     blocked = msg.startswith("Cannot switch")
@@ -951,8 +978,15 @@ def api_trader_stop():
 
 @app.route("/api/trader/force-close", methods=["POST"])
 def api_trader_force_close():
-    body = request.get_json(silent=True) or {}
-    symbol = str(body.get("symbol", "")).strip().upper() or None
+    body = request.get_json(silent=True)
+    if body is None:
+        body = {}
+    if not isinstance(body, dict):
+        return jsonify({"ok": False, "message": "A JSON object is required."}), 400
+    raw_symbol = body.get("symbol", "")
+    symbol = stark_trader.normalize_symbol(raw_symbol) if raw_symbol else None
+    if raw_symbol and not symbol:
+        return jsonify({"ok": False, "message": "A valid USDT trading pair is required."}), 400
     result, status_code = stark_trader.force_close_position(symbol)
     return jsonify(result), status_code
 
@@ -1008,7 +1042,9 @@ def api_chat_history():
 
 @app.route("/api/chat", methods=["POST"])
 def api_chat():
-    body = request.get_json(silent=True) or {}
+    body = request.get_json(silent=True)
+    if not isinstance(body, dict):
+        return jsonify({"ok": False, "error": "A JSON object is required."}), 400
     text = str(body.get("message", "")).strip()
     if not text:
         return jsonify({"ok": False, "error": "Message cannot be empty."}), 400
@@ -1088,7 +1124,12 @@ def main():
     stark_trader._ensure_state_loaded()
     host = os.environ.get("HOST", "127.0.0.1")
     _validate_dashboard_host(host)
-    port = int(os.environ.get("PORT", "5000"))
+    try:
+        port = int(os.environ.get("PORT", "5000"))
+    except (TypeError, ValueError):
+        raise RuntimeError("PORT must be an integer between 1 and 65535.")
+    if not 1 <= port <= 65535:
+        raise RuntimeError("PORT must be an integer between 1 and 65535.")
     print("==========================================")
     print(f"  ⚡ STARK INDUSTRY v{APP_VERSION} WEB DASHBOARD")
     print("==========================================")
