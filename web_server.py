@@ -8,6 +8,8 @@ Run with:
 
 from collections import deque
 from datetime import datetime
+import hmac
+import ipaddress
 import json
 import math
 import os
@@ -18,6 +20,7 @@ import threading
 import time
 
 from flask import Flask, Response, jsonify, render_template, request
+from urllib.parse import urlsplit
 
 from agents import stark_coder, stark_publisher, stark_trader
 from core import ai_brain
@@ -34,6 +37,7 @@ app = Flask(
     static_folder=STATIC_DIR,
     static_url_path="/static",
 )
+app.config["MAX_CONTENT_LENGTH"] = 1 * 1024 * 1024
 
 _chat_lock = threading.Lock()
 _key_test_lock = threading.Lock()
@@ -69,9 +73,10 @@ ROUTE_LABELS = {
 
 def _safe_float(val, default=0.0):
     try:
-        return float(val)
-    except Exception:
+        number = float(val)
+    except (TypeError, ValueError, OverflowError):
         return default
+    return number if math.isfinite(number) else default
 
 
 def _parse_event_line(raw_line):
@@ -526,6 +531,71 @@ def _add_security_headers(resp):
     return resp
 
 
+@app.before_request
+def _protect_dashboard():
+    """Require Basic auth when configured and reject cross-origin state changes."""
+    if request.method in {"POST", "PUT", "PATCH", "DELETE"}:
+        origin = request.headers.get("Origin")
+        if origin:
+            try:
+                origin_host = urlsplit(origin).netloc.lower()
+            except ValueError:
+                origin_host = ""
+            if not origin_host or origin_host != request.host.lower():
+                return jsonify({"ok": False, "error": "Cross-origin request rejected."}), 403
+
+    username = os.environ.get("DASHBOARD_USERNAME", "")
+    password = os.environ.get("DASHBOARD_PASSWORD", "")
+    if bool(username) != bool(password):
+        return jsonify({
+            "ok": False,
+            "error": "Dashboard authentication is misconfigured; set both DASHBOARD_USERNAME and DASHBOARD_PASSWORD.",
+        }), 503
+    if not username:
+        return None
+
+    auth = request.authorization
+    supplied_user = auth.username if auth and auth.type.lower() == "basic" else ""
+    supplied_password = auth.password if auth and auth.type.lower() == "basic" else ""
+    if not (
+        hmac.compare_digest(supplied_user or "", username)
+        and hmac.compare_digest(supplied_password or "", password)
+    ):
+        response = jsonify({"ok": False, "error": "Authentication required."})
+        response.status_code = 401
+        response.headers["WWW-Authenticate"] = 'Basic realm="Stark Industry Dashboard"'
+        return response
+    return None
+
+
+@app.after_request
+def _add_security_headers(resp):
+    resp.headers["X-Content-Type-Options"] = "nosniff"
+    resp.headers["X-Frame-Options"] = "SAMEORIGIN"
+    resp.headers["Referrer-Policy"] = "same-origin"
+    resp.headers["Cache-Control"] = "no-store" if request.path.startswith("/api/") else "no-cache"
+    return resp
+
+
+def _validate_dashboard_host(host):
+    """Remote binding is disabled unless HTTP Basic credentials are configured."""
+    username = os.environ.get("DASHBOARD_USERNAME", "")
+    password = os.environ.get("DASHBOARD_PASSWORD", "")
+    if bool(username) != bool(password):
+        raise RuntimeError(
+            "Set both DASHBOARD_USERNAME and DASHBOARD_PASSWORD, or unset both."
+        )
+    try:
+        is_loopback = ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        is_loopback = host.lower() == "localhost"
+    if not is_loopback and not (username and password):
+        raise RuntimeError(
+            "Refusing remote dashboard binding without authentication. "
+            "Set DASHBOARD_USERNAME and DASHBOARD_PASSWORD first."
+        )
+
+
 @app.route("/")
 def index():
     return render_template("index.html", version=APP_VERSION)
@@ -595,12 +665,17 @@ def api_trader_indicators():
     symbol = request.args.get("symbol", snap["symbol"]).strip().upper()
     if not symbol:
         symbol = snap["symbol"]
-    symbol = re.sub(r"[^A-Za-z0-9]", "", symbol)
-    if not symbol.endswith("USDT"):
-        symbol += "USDT"
+    symbol = _normalize_market_symbol(symbol)
+    if not re.fullmatch(r"[A-Z0-9]{2,15}USDT", symbol):
+        return jsonify({"ok": False, "error": "A valid USDT trading pair is required."}), 400
 
-    k1m = stark_trader.get_klines(symbol, "1m", 30)
-    k15m = stark_trader.get_klines(symbol, "15m", 30)
+    now_ms = int(time.time() * 1000)
+    k1m = stark_trader._closed_klines(
+        stark_trader.get_klines(symbol, "1m", 30), now_ms=now_ms
+    )
+    k15m = stark_trader._closed_klines(
+        stark_trader.get_klines(symbol, "15m", 30), now_ms=now_ms
+    )
     if not k1m or not k15m:
         return jsonify(
             {
@@ -610,7 +685,10 @@ def api_trader_indicators():
             }
         )
 
-    ind = stark_trader.compute_indicators(k1m, k15m)
+    try:
+        ind = stark_trader.compute_indicators(k1m, k15m)
+    except ValueError as exc:
+        return jsonify({"ok": False, "symbol": symbol, "error": str(exc)}), 422
     tech_sig = stark_trader.evaluate_technical_signal(ind)
     return jsonify(
         {
@@ -634,8 +712,11 @@ def api_trader_indicators():
 
 
 def _normalize_market_symbol(raw_symbol):
-    symbol = re.sub(r"[^A-Za-z0-9]", "", str(raw_symbol or "")).upper()
-    if symbol and not symbol.endswith("USDT"):
+    # Reject punctuation instead of silently stripping it into a different symbol.
+    symbol = str(raw_symbol or "").strip().upper()
+    if not symbol or not re.fullmatch(r"[A-Z0-9]{2,15}(?:USDT)?", symbol):
+        return ""
+    if not symbol.endswith("USDT"):
         symbol += "USDT"
     return symbol
 
@@ -1025,7 +1106,8 @@ def api_keys_test():
 def main():
     stark_trader.init_db()
     stark_trader._ensure_state_loaded()
-    host = os.environ.get("HOST", "0.0.0.0")
+    host = os.environ.get("HOST", "127.0.0.1")
+    _validate_dashboard_host(host)
     port = int(os.environ.get("PORT", "5000"))
     print("==========================================")
     print(f"  ⚡ STARK INDUSTRY v{APP_VERSION} WEB DASHBOARD")
