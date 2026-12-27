@@ -44,6 +44,7 @@
     candleInterval: "1m",
     candles: null,
     candleHoverIdx: -1,
+    performanceLoaded: false,
   };
 
   const $ = (id) => document.getElementById(id);
@@ -120,6 +121,7 @@
     if (view === "overview") {
       requestAnimationFrame(() => drawEquityChart());
       if (!state.scannerLoaded) loadScanner();
+      if (!state.performanceLoaded) loadPerformanceAnalytics();
     } else if (view === "terminal") {
       loadTrades();
       if (!state.indicatorsLoaded) loadIndicators(false);
@@ -276,6 +278,9 @@
     $("chartEmpty").hidden = curve.length > 1;
     if (state.view === "overview") drawEquityChart();
 
+    // Live paper-account guardrails
+    renderRiskMonitor(t);
+
     // Open Position
     renderOpenPosition(t);
 
@@ -294,6 +299,60 @@
     if (state.view === "terminal" && state.trades.length !== (stats.total_trades || 0)) {
       loadTrades();
     }
+  }
+
+
+  function renderRiskMonitor(trader) {
+    const positions = trader.active_positions || (trader.open_position ? [trader.open_position] : []);
+    const maxPositions = Math.max(1, Number(trader.max_open_positions) || 4);
+    const pausedForGuard = !!trader.entries_paused, running = !!trader.running;
+    const chip = $("riskGateChip");
+    chip.textContent = pausedForGuard ? "ENTRY HOLD" : running ? "ACTIVE" : "PAUSED";
+    chip.className = pausedForGuard || !running ? "state-chip chip-paused" : "state-chip chip-running";
+    $("riskGateText").textContent = pausedForGuard
+      ? "Daily loss guard is holding new entries. Existing paper positions continue to be managed."
+      : running ? "Paper engine is active. New entries remain subject to configured strategy and risk checks."
+      : "Paper engine is paused. No new entries will be opened.";
+    $("riskPositionCount").textContent = `${positions.length} / ${maxPositions}`;
+    $("riskPositionFill").style.width = `${Math.min(100, positions.length / maxPositions * 100)}%`;
+    $("riskPositionMeta").textContent = positions.length ? "Paper position slots currently occupied" : "No paper positions open";
+    const unrealized = positions.reduce((sum,p) => sum + (Number.isFinite(Number(p.unrealized_pnl_usd)) ? Number(p.unrealized_pnl_usd) : 0), 0);
+    const pnl = $("riskUnrealizedPnl"); pnl.textContent = fmtUsd(unrealized, true);
+    pnl.className = `v mono ${unrealized > 0 ? "text-emerald" : unrealized < 0 ? "text-rose" : ""}`;
+    $("riskConfig").textContent = `TP ${fmtPct(trader.take_profit_pct)} · SL ${fmtPct(trader.stop_loss_pct)} · Trail ${fmtPct(trader.trailing_activate_pct)}`;
+  }
+
+  async function loadPerformanceAnalytics(showToast = false) {
+    const button = $("btnRefreshPerformance");
+    if (button) { button.disabled = true; button.textContent = "Loading…"; }
+    try {
+      const { data } = await apiJson("/api/trades?limit=200");
+      const trades = Array.isArray(data.trades) ? data.trades : [];
+      const values = trades.map(t => Number(t.pnl_usd)).filter(Number.isFinite);
+      const wins = values.filter(v => v > 0), losses = values.filter(v => v < 0);
+      const grossProfit = wins.reduce((a,v) => a+v,0), grossLoss = Math.abs(losses.reduce((a,v) => a+v,0));
+      const expectancy = values.length ? values.reduce((a,v) => a+v,0)/values.length : null;
+      $("perfProfitFactor").textContent = grossLoss ? (grossProfit/grossLoss).toFixed(2) : grossProfit ? "∞" : "—";
+      $("perfExpectancy").textContent = expectancy === null ? "—" : fmtUsd(expectancy,true);
+      $("perfAvgWin").textContent = wins.length ? fmtUsd(grossProfit/wins.length) : "—";
+      $("perfAvgLoss").textContent = losses.length ? fmtUsd(grossLoss/losses.length) : "—";
+      let streak = "—";
+      if (trades.length) {
+        const first = Number(trades[0].pnl_usd);
+        if (Number.isFinite(first) && first !== 0) {
+          const positive = first > 0; let count = 0;
+          for (const trade of trades) { const value=Number(trade.pnl_usd); if(!Number.isFinite(value)||value===0||(value>0)!==positive) break; count++; }
+          streak = `${count} ${positive ? "win" : "loss"}${count===1?"":"s"}`;
+        } else streak = "No streak";
+      }
+      $("perfStreak").textContent = streak;
+      $("perfMeta").textContent = trades.length ? `Latest ${trades.length} of ${data.total ?? trades.length} closed paper trades · realized P&L only` : "No closed paper trades yet. Metrics will populate from recorded results.";
+      state.performanceLoaded = true;
+      if (showToast) toast("Performance analytics refreshed.","ok");
+    } catch(err) {
+      $("perfMeta").textContent = `Analytics unavailable: ${err.message}`;
+      if (showToast) toast("Performance analytics could not be refreshed.","err");
+    } finally { if(button){button.disabled=false;button.textContent="Refresh";} }
   }
 
   function renderOpenPosition(trader) {
@@ -931,6 +990,19 @@
       $("indSignal").textContent = `${sig.signal || "HOLD"} (${sig.confidence ?? 0}%)`;
       $("indSignal").className = `v mono ${sig.signal === "BUY" ? "text-emerald" : sig.signal === "SELL" ? "text-rose" : "text-muted"}`;
       $("indMeta").textContent = `Binance 1m / 15m klines • Updated ${data.updated_at}`;
+
+      const trendClass = value => { const text=String(value||"").toUpperCase(); return text.includes("BULL")?"text-emerald":text.includes("BEAR")?"text-rose":"text-muted"; };
+      [["mtf5m",ind.trend_5m],["mtf15m",ind.trend],["mtf1h",ind.trend_1h]].forEach(([id,value])=>{ $(id).textContent=value||"UNAVAILABLE"; $(id).className=`v mono ${trendClass(value)}`; });
+      $("mtfAlignment").textContent=ind.mtf_alignment||"UNAVAILABLE";
+      $("mtfAlignment").className=`v mono ${trendClass(ind.mtf_alignment)}`;
+      const regime=String(ind.market_regime||"UNAVAILABLE").replace(/_/g," ");
+      $("marketRegime").textContent=regime;
+      $("marketRegime").className=`state-chip ${regime.includes("TREND")?"chip-running":"chip-idle"}`;
+      $("marketAdx").textContent=ind.adx_15m!==null&&ind.adx_15m!==undefined&&Number.isFinite(Number(ind.adx_15m))?Number(ind.adx_15m).toFixed(1):"—";
+      $("marketAtr").textContent=ind.atr_pct_15m!==null&&ind.atr_pct_15m!==undefined&&Number.isFinite(Number(ind.atr_pct_15m))?`${Number(ind.atr_pct_15m).toFixed(2)}%`:"—";
+      const confidence=Math.max(0,Math.min(100,Number(sig.confidence)||0));
+      $("signalConfidenceValue").textContent=`${confidence.toFixed(0)}%`;
+      $("signalConfidenceBar").style.width=`${confidence}%`;
       $("indReason").textContent = sig.reason || "—";
       if (showToast) toast(`Indicators refreshed for ${data.symbol}`, "ok");
     } catch (err) {
@@ -1282,7 +1354,7 @@
       await fetchStatus();
       if (state.view === "terminal") loadTrades();
       if (state.view === "keys") loadKeysStatus();
-      if (state.view === "overview") loadScanner();
+      if (state.view === "overview") { loadScanner(); loadPerformanceAnalytics(); }
       if (state.view === "terminal") loadCandles();
       if (state.view === "settings") loadSettings();
       toast("Telemetry synced.", "info");
@@ -1331,6 +1403,7 @@
     $("confirmResetBtn").addEventListener("click", resetTraderMemory);
 
     $("btnRefreshScanner").addEventListener("click", loadScanner);
+    $("btnRefreshPerformance").addEventListener("click", () => loadPerformanceAnalytics(true));
     $("scannerGrid").addEventListener("click", (event) => {
       const button = event.target.closest("[data-switch-symbol]");
       if (button) startTrader(button.dataset.switchSymbol);
