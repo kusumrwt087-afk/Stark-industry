@@ -96,8 +96,9 @@ def _redact_secret_text(value):
     for secret in sorted((item for item in secrets if item), key=len, reverse=True):
         message = message.replace(secret, "[REDACTED]")
     # Also remove generic bearer-token values if a provider echoes request details.
+    message = re.sub(r"(?i)bearer\s+\S+", "Bearer [REDACTED]", message)
     message = re.sub(
-        r"(?i)(bearer\s+)[A-Za-z0-9._~+/=-]{8,}",
+        r"(?i)(authorization\s*:\s*)[^,;]+",
         r"\1[REDACTED]",
         message,
     )
