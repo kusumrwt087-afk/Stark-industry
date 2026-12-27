@@ -940,10 +940,13 @@ def api_settings_post():
 @app.route("/api/trader/start", methods=["POST"])
 def api_trader_start():
     body = request.get_json(silent=True) or {}
-    raw_symbol = str(body.get("symbol", "BTCUSDT")).strip()
-    cleaned = re.sub(r"[^A-Za-z0-9]", "", raw_symbol).upper() or "BTCUSDT"
-    if not cleaned.endswith("USDT"):
-        cleaned += "USDT"
+    raw_symbol = body.get("symbol", "BTCUSDT")
+    cleaned = _normalize_market_symbol(raw_symbol)
+    if not re.fullmatch(r"[A-Z0-9]{2,15}USDT", cleaned):
+        return jsonify({
+            "ok": False,
+            "error": "A valid Binance USDT pair is required.",
+        }), 400
 
     msg = stark_trader.start(cleaned)
     blocked = msg.startswith("Cannot switch")
