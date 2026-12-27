@@ -49,6 +49,25 @@ def test_walk_forward_starts_signals_after_warmup_and_splits_windows():
     assert seen_lengths[0] == 6
 
 
+def test_walk_forward_derives_end_time_when_csv_omits_close_time():
+    rows = candles(8)
+    for row in rows:
+        row.pop("close_time")
+
+    result = run_walk_forward(
+        rows,
+        warmup_bars=3,
+        test_bars=3,
+        signal_provider=lambda *_: {"signal": "HOLD"},
+        leverage=1,
+        max_open_positions=1,
+        fee_rate=0,
+        slippage_bps=0,
+    )
+
+    assert result["folds"][0]["test_end_time"] == rows[5]["open_time"] + 59_999
+
+
 @pytest.mark.parametrize(
     "kwargs",
     [
