@@ -20,7 +20,7 @@ Multi-agent AI CLI assistant powered by **Gemini** and **OpenRouter** with autom
 ```text
 Stark-industry/
 ├── stark_agent.py          # Interactive CLI entry point + Auto-Router
-├── web_server.py           # Lightweight Flask web dashboard server (0.0.0.0:5000)
+├── web_server.py           # Lightweight Flask web dashboard server (127.0.0.1:5000 by default)
 ├── dashboard/
 │   ├── templates/
 │   │   └── index.html      # Single-page Command Center UI (desktop & mobile/Termux)
@@ -146,14 +146,16 @@ python3 web_server.py
 
 Install test dependencies with `pip install -r requirements-dev.txt`, then run the API tests with `python -m pytest`.
 
-Open **`http://localhost:5000`** in your browser (or `http://<your-device-ip>:5000` on your local network). Override the port via the `PORT` environment variable (e.g., `PORT=8080 python3 web_server.py`).
+Open **`http://localhost:5000`** in your browser. The server binds to `127.0.0.1` by default, so it is not exposed to your local network. Override the port via `PORT` (e.g. `PORT=8080 python3 web_server.py`).
+
+For a trusted local network only, remote binding requires both `DASHBOARD_USERNAME` and `DASHBOARD_PASSWORD` to be set, plus `HOST=0.0.0.0`. Without both credentials the server refuses to start on a non-loopback address. The dashboard also requires authentication when credentials are configured, rejects cross-origin state-changing requests, and limits request bodies to 1 MiB. Basic authentication over this built-in HTTP server is **not encrypted**: do not expose it to the public internet or use it on an untrusted network.
 
 Dashboard views:
 - **Command Center** — Live KPI banner (including a fresh cached price while paused), HiDPI equity curve, multi-position monitor with per-trade margin/leverage and individual force-close controls, quick controls, and a multi-coin opportunity radar.
 - **Live Terminal** — Binance indicators, a pure-canvas 1m/15m candlestick chart with EMA10/EMA20 overlays and available trade markers, sortable SQLite history, and color-coded `AI` / `TECH_FALLBACK` events.
 - **Settings** — SQLite-persisted take-profit, stop-loss, trailing activation, daily loss cap, analysis interval, scanner pairs, 5x/10x/20x leverage, and a 3- or 4-position limit.
 - **AI Console** — Interactive chat wired to `core/ai_brain.py` and the Auto-Router with route badges, quick prompt chips, Markdown + copyable code blocks, and Clear Memory.
-- **Keys Health** — One-click `ai_brain.test_keys()` probe showing masked keys, active model, latency (`ms`), error category, and fallback chains (raw API keys are **never** exposed to the browser).
+- **Keys Health** — One-click `ai_brain.test_keys()` probe showing fully masked keys, active model, latency (`ms`), error category, and fallback chains (raw API keys are **never** exposed to the browser).
 
 The dashboard and trader run directly on Python/Flask with no Node/npm build step and no JavaScript CDN dependencies. Public Binance market data is briefly cached to limit requests. The running trader scans the configured pairs while managing every open position independently. `.env` and SQLite database files remain ignored by Git.
 
