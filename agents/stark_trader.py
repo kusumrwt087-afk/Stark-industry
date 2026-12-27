@@ -1,6 +1,7 @@
 import json
 import math
 import os
+import re
 import sqlite3
 import threading
 import time
@@ -52,7 +53,8 @@ state = {
     "last_symbol_check_ts": {},
 }
 
-_lock = threading.Lock()
+# RLock is required because event logging can occur inside state transitions.
+_lock = threading.RLock()
 _stop_event = threading.Event()
 _thread = None
 _loaded_db_path = None
@@ -436,7 +438,10 @@ def get_recent_trades(limit=5):
 
 
 def get_crypto_price(symbol):
-    url = f"https://api.binance.com/api/v3/ticker/price?symbol={symbol.upper()}"
+    symbol = str(symbol or "").strip().upper()
+    if not re.fullmatch(r"[A-Z0-9]{2,15}USDT", symbol):
+        return None
+    url = f"https://api.binance.com/api/v3/ticker/price?symbol={symbol}"
     for _ in range(3):
         try:
             req = urllib.request.Request(url, headers={'User-Agent': 'Mozilla/5.0'})
@@ -448,9 +453,14 @@ def get_crypto_price(symbol):
 
 
 def get_klines(symbol, interval="1m", limit=30):
+    symbol = str(symbol or "").strip().upper()
+    if not re.fullmatch(r"[A-Z0-9]{2,15}USDT", symbol):
+        return []
+    if interval not in ("1m", "15m") or isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= 1000:
+        return []
     url = (
-        f"https://api.binance.com/api/v3/klines"
-        f"?symbol={symbol.upper()}&interval={interval}&limit={limit}"
+        "https://api.binance.com/api/v3/klines"
+        f"?symbol={symbol}&interval={interval}&limit={limit}"
     )
     for _ in range(3):
         try:
@@ -629,13 +639,15 @@ Only BUY or SELL if confidence >= {AI_CONFIDENCE_THRESHOLD}. Otherwise HOLD."""
         if sig in ("BUY", "SELL", "HOLD"):
             try:
                 conf = float(decision.get("confidence", 0))
-            except Exception:
-                conf = 0.0
+            except (TypeError, ValueError, OverflowError):
+                conf = float("nan")
+            if not math.isfinite(conf) or not 0.0 <= conf <= 100.0:
+                return evaluate_technical_signal(ind)
             reason = str(decision.get("reason", "")).strip() or "AI signal"
             return {
                 "signal": sig,
                 "confidence": conf,
-                "reason": reason,
+                "reason": reason[:240],
                 "source": "AI",
             }
 
@@ -984,9 +996,11 @@ def _trading_loop():
 def start(symbol="BTCUSDT"):
     global _thread
     _ensure_state_loaded()
-    sym = symbol.upper()
+    sym = str(symbol or "").strip().upper()
     if not sym.endswith("USDT"):
         sym += "USDT"
+    if not re.fullmatch(r"[A-Z0-9]{2,15}USDT", sym):
+        return "Invalid symbol. Use a Binance USDT pair such as BTCUSDT."
     price = get_crypto_price(sym)
     if not price:
         return f"Invalid symbol or network error for '{sym}'."

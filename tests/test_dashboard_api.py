@@ -1,3 +1,4 @@
+import base64
 import json
 import sqlite3
 from datetime import datetime
@@ -10,6 +11,8 @@ import web_server
 
 @pytest.fixture(autouse=True)
 def isolated_database(tmp_path, monkeypatch):
+    monkeypatch.delenv("DASHBOARD_USERNAME", raising=False)
+    monkeypatch.delenv("DASHBOARD_PASSWORD", raising=False)
     monkeypatch.setattr(stark_trader, "DB_NAME", str(tmp_path / "test.db"))
     monkeypatch.setattr(stark_trader, "_loaded_db_path", None)
     monkeypatch.setattr(web_server, "_market_cache", {})
@@ -305,3 +308,130 @@ def test_trading_tick_opens_multiple_distinct_symbol_positions(monkeypatch):
     assert set(positions) == {"BTCUSDT", "ETHUSDT", "SOLUSDT", "DOGEUSDT"}
     assert {item["leverage"] for item in positions.values()} == {10}
     assert sum(item["margin"] for item in positions.values()) == pytest.approx(1000)
+
+
+
+def test_dashboard_requires_basic_auth_when_credentials_are_configured(monkeypatch):
+    monkeypatch.setenv("DASHBOARD_USERNAME", "stark-test")
+    monkeypatch.setenv("DASHBOARD_PASSWORD", "test-secret")
+    client = web_server.app.test_client()
+
+    denied = client.get("/api/status")
+    assert denied.status_code == 401
+    assert denied.headers["WWW-Authenticate"].startswith("Basic")
+
+    token = base64.b64encode(b"stark-test:test-secret").decode("ascii")
+    allowed = client.get("/api/status", headers={"Authorization": f"Basic {token}"})
+    assert allowed.status_code == 200
+
+
+def test_dashboard_rejects_cross_origin_state_changes(monkeypatch):
+    monkeypatch.setenv("DASHBOARD_USERNAME", "stark-test")
+    monkeypatch.setenv("DASHBOARD_PASSWORD", "test-secret")
+    token = base64.b64encode(b"stark-test:test-secret").decode("ascii")
+    response = web_server.app.test_client().post(
+        "/api/trader/stop",
+        headers={
+            "Authorization": f"Basic {token}",
+            "Origin": "https://attacker.example",
+        },
+    )
+    assert response.status_code == 403
+    assert response.get_json()["error"] == "Cross-origin request rejected."
+
+
+def test_remote_dashboard_binding_requires_authentication(monkeypatch):
+    monkeypatch.delenv("DASHBOARD_USERNAME", raising=False)
+    monkeypatch.delenv("DASHBOARD_PASSWORD", raising=False)
+    with pytest.raises(RuntimeError, match="without authentication"):
+        web_server._validate_dashboard_host("0.0.0.0")
+
+    monkeypatch.setenv("DASHBOARD_USERNAME", "stark-test")
+    monkeypatch.setenv("DASHBOARD_PASSWORD", "test-secret")
+    web_server._validate_dashboard_host("0.0.0.0")
+
+
+def test_dashboard_rejects_oversized_request_bodies():
+    response = web_server.app.test_client().post(
+        "/api/chat",
+        data="x" * (1024 * 1024 + 1),
+        content_type="application/json",
+    )
+    assert response.status_code == 413
+
+
+def test_ai_signal_rejects_out_of_range_confidence(monkeypatch):
+    monkeypatch.setattr(
+        stark_trader.ai_brain,
+        "ask",
+        lambda *args, **kwargs: '{"signal":"BUY","confidence":9999,"reason":"bad"}',
+    )
+    fallback = {
+        "signal": "HOLD",
+        "confidence": 50,
+        "reason": "safe fallback",
+        "source": "TECH_FALLBACK",
+    }
+    monkeypatch.setattr(stark_trader, "evaluate_technical_signal", lambda indicators: fallback)
+
+    indicators = {
+        "price": 1, "trend": "NEUTRAL", "ema20_15m": 1,
+        "rsi": 50, "ema10": 1, "ema20": 1, "vol_ratio": 1,
+        "momentum_pct": 0, "last_5_closes": [1, 1, 1, 1, 1],
+    }
+    result = stark_trader.evaluate_signal("BTCUSDT", indicators, [])
+    assert result == fallback
+
+
+def test_ai_signal_rejects_non_finite_confidence(monkeypatch):
+    monkeypatch.setattr(
+        stark_trader.ai_brain,
+        "ask",
+        lambda *args, **kwargs: '{"signal":"BUY","confidence":NaN,"reason":"bad"}',
+    )
+    fallback = {"signal": "HOLD", "confidence": 50, "reason": "fallback", "source": "TECH_FALLBACK"}
+    monkeypatch.setattr(stark_trader, "evaluate_technical_signal", lambda indicators: fallback)
+
+    indicators = {
+        "price": 1, "trend": "NEUTRAL", "ema20_15m": 1,
+        "rsi": 50, "ema10": 1, "ema20": 1, "vol_ratio": 1,
+        "momentum_pct": 0, "last_5_closes": [1, 1, 1, 1, 1],
+    }
+    assert stark_trader.evaluate_signal("BTCUSDT", indicators, []) == fallback
+
+
+def test_trader_rejects_invalid_market_symbols_without_network(monkeypatch):
+    monkeypatch.setattr(
+        stark_trader,
+        "get_crypto_price",
+        lambda symbol: pytest.fail("network must not be called for invalid symbols"),
+    )
+    assert "Invalid symbol" in stark_trader.start("BTC/USDT?bad")
+    assert stark_trader.get_klines("BTC/USDT?bad", "1m", 30) == []
+    assert stark_trader.get_klines("BTCUSDT", "1h", 30) == []
+
+
+def test_event_logging_is_safe_inside_state_lock():
+    with stark_trader._lock:
+        stark_trader._log_event("nested lock regression")
+    assert "nested lock regression" in stark_trader.events(1)
+
+
+def test_settings_reject_non_finite_numbers():
+    client = web_server.app.test_client()
+    response = client.post(
+        "/api/settings",
+        data='{"tp_pct": Infinity}',
+        content_type="application/json",
+    )
+    assert response.status_code == 400
+
+
+def test_indicator_endpoint_rejects_invalid_symbol_without_network(monkeypatch):
+    monkeypatch.setattr(
+        stark_trader,
+        "get_klines",
+        lambda *args: pytest.fail("network must not be called for invalid symbols"),
+    )
+    response = web_server.app.test_client().get("/api/trader/indicators?symbol=BTC/USDT")
+    assert response.status_code == 400
