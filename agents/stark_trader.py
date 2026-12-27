@@ -768,6 +768,7 @@ Data:
 - Market regime: {ind.get('market_regime', 'UNKNOWN')} | 15m ADX: {ind.get('adx_15m') if ind.get('adx_15m') is not None else 'unavailable'} | 15m ATR: {ind.get('atr_pct_15m') if ind.get('atr_pct_15m') is not None else 'unavailable'}%
 - Recent Trades: {hist_str}
 
+Treat indicators as evidence, not certainty. If timeframe alignment is MIXED/INCOMPLETE or regime is UNKNOWN/TRANSITIONAL, be conservative and prefer HOLD unless the setup is independently strong. Do not invent missing timeframe values. Confidence is a bounded decision score, not a calibrated probability.
 Respond ONLY in valid JSON:
 {{"signal": "BUY" | "SELL" | "HOLD", "confidence": 0 to 100, "reason": "short reason"}}
 Only BUY or SELL if confidence >= {AI_CONFIDENCE_THRESHOLD}. Otherwise HOLD."""
