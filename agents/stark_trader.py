@@ -504,7 +504,7 @@ def calculate_rsi(prices, period=14):
         else:
             losses -= diff
     if losses == 0:
-        return 100.0
+        return 50.0 if gains == 0 else 100.0
     rs = (gains / period) / (losses / period)
     return 100.0 - (100.0 / (1.0 + rs))
 
