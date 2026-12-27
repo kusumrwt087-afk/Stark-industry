@@ -1,6 +1,7 @@
 import json
 import math
 import os
+import re
 import sqlite3
 import threading
 import time
@@ -436,28 +437,57 @@ def get_recent_trades(limit=5):
         conn.close()
 
 
+def _normalize_symbol(symbol, append_quote=False):
+    if not isinstance(symbol, str):
+        return ""
+    normalized = symbol.strip().upper()
+    if append_quote and normalized and not normalized.endswith("USDT"):
+        normalized += "USDT"
+    return normalized if re.fullmatch(r"[A-Z0-9]{2,15}USDT", normalized) else ""
+
+
 def get_crypto_price(symbol):
-    url = f"https://api.binance.com/api/v3/ticker/price?symbol={symbol.upper()}"
+    normalized = _normalize_symbol(symbol)
+    if not normalized:
+        return None
+    url = f"https://api.binance.com/api/v3/ticker/price?symbol={normalized}"
     for _ in range(3):
         try:
-            req = urllib.request.Request(url, headers={'User-Agent': 'Mozilla/5.0'})
+            req = urllib.request.Request(url, headers={"User-Agent": "StarkIndustry/1.2"})
             with urllib.request.urlopen(req, timeout=5) as resp:
-                return float(json.loads(resp.read().decode())['price'])
+                payload = json.loads(resp.read().decode())
+            price = float(payload["price"])
+            return price if math.isfinite(price) and price > 0 else None
         except Exception:
             time.sleep(1)
     return None
 
 
 def get_klines(symbol, interval="1m", limit=30):
+    normalized = _normalize_symbol(symbol)
+    allowed_intervals = {
+        "1m", "3m", "5m", "15m", "30m", "1h", "2h", "4h", "6h",
+        "8h", "12h", "1d", "3d", "1w", "1M",
+    }
+    if not normalized:
+        raise ValueError("symbol must be a valid Binance USDT pair")
+    if interval not in allowed_intervals:
+        raise ValueError("unsupported Binance kline interval")
+    if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= 1000:
+        raise ValueError("kline limit must be an integer between 1 and 1000")
+
     url = (
-        f"https://api.binance.com/api/v3/klines"
-        f"?symbol={symbol.upper()}&interval={interval}&limit={limit}"
+        "https://api.binance.com/api/v3/klines"
+        f"?symbol={normalized}&interval={interval}&limit={limit}"
     )
     for _ in range(3):
         try:
-            req = urllib.request.Request(url, headers={'User-Agent': 'Mozilla/5.0'})
+            req = urllib.request.Request(url, headers={"User-Agent": "StarkIndustry/1.2"})
             with urllib.request.urlopen(req, timeout=5) as resp:
-                return json.loads(resp.read().decode())
+                payload = json.loads(resp.read().decode())
+            if isinstance(payload, list):
+                return payload
+            return []
         except Exception:
             time.sleep(1)
     return []
@@ -1151,9 +1181,9 @@ def _trading_loop():
 def start(symbol="BTCUSDT"):
     global _thread
     _ensure_state_loaded()
-    sym = symbol.upper()
-    if not sym.endswith("USDT"):
-        sym += "USDT"
+    sym = _normalize_symbol(symbol, append_quote=True)
+    if not sym:
+        return "Invalid symbol. Use a Binance USDT pair such as BTCUSDT."
     price = get_crypto_price(sym)
     if not price:
         return f"Invalid symbol or network error for '{sym}'."
