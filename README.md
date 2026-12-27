@@ -20,7 +20,7 @@ Multi-agent AI CLI assistant powered by **Gemini** and **OpenRouter** with autom
 ```text
 Stark-industry/
 ├── stark_agent.py          # Interactive CLI entry point + Auto-Router
-├── web_server.py           # Lightweight Flask web dashboard server (0.0.0.0:5000)
+├── web_server.py           # Lightweight Flask dashboard server (localhost by default; authenticated remote access)
 ├── dashboard/
 │   ├── templates/
 │   │   └── index.html      # Single-page Command Center UI (desktop & mobile/Termux)
@@ -146,7 +146,17 @@ python3 web_server.py
 
 Install test dependencies with `pip install -r requirements-dev.txt`, then run the API tests with `python -m pytest`.
 
-Open **`http://localhost:5000`** in your browser (or `http://<your-device-ip>:5000` on your local network). Override the port via the `PORT` environment variable (e.g., `PORT=8080 python3 web_server.py`).
+Open **`http://localhost:5000`** in your browser. The dashboard binds to `127.0.0.1` by default and is intentionally local-only.
+
+To expose it on your local network, configure authentication before starting it:
+
+```bash
+export DASHBOARD_USERNAME="your-username"
+export DASHBOARD_PASSWORD="use-a-long-unique-password"
+HOST=0.0.0.0 python3 web_server.py
+```
+
+Remote binding without both credentials is refused. Keep the dashboard on trusted networks only. Override the port via the `PORT` environment variable (e.g., `PORT=8080 python3 web_server.py`).
 
 Dashboard views:
 - **Command Center** — Live KPI banner (including a fresh cached price while paused), HiDPI equity curve, multi-position monitor with per-trade margin/leverage and individual force-close controls, quick controls, and a multi-coin opportunity radar.
