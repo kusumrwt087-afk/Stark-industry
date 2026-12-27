@@ -15,6 +15,7 @@ def isolated_database(tmp_path, monkeypatch):
     monkeypatch.setattr(web_server, "_market_cache", {})
     for key, value in {
         "running": False,
+        "entries_paused": False,
         "symbol": "BTCUSDT",
         "balance": stark_trader.INITIAL_BALANCE,
         "position": None,
@@ -305,3 +306,62 @@ def test_trading_tick_opens_multiple_distinct_symbol_positions(monkeypatch):
     assert set(positions) == {"BTCUSDT", "ETHUSDT", "SOLUSDT", "DOGEUSDT"}
     assert {item["leverage"] for item in positions.values()} == {10}
     assert sum(item["margin"] for item in positions.values()) == pytest.approx(1000)
+
+
+
+def test_daily_loss_pauses_new_entries_but_keeps_open_position_management(monkeypatch):
+    stark_trader._save_open_position(
+        "BTCUSDT", "LONG", 100.0, 0.0, "existing position",
+        "2026-12-27 08:00:00", "AI", 5, 250.0,
+    )
+    stark_trader.init_db()
+    conn = sqlite3.connect(stark_trader.DB_NAME)
+    try:
+        conn.execute(
+            "INSERT INTO trades (timestamp, symbol, action, price, result, profit, reason, "
+            "entry_price, entry_timestamp, leverage, margin, pnl_usd) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (datetime.now().strftime("%Y-%m-%d %H:%M:%S"), "ETHUSDT",
+             "CLOSE_LONG", 90.0, "LOSS", -4.0, "daily loss test",
+             100.0, "2026-12-27 07:00:00", 5, 250.0, -40.0),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    managed = []
+    monkeypatch.setattr(stark_trader, "get_crypto_price", lambda symbol: 100.0)
+    monkeypatch.setattr(
+        stark_trader, "_manage_open_position",
+        lambda symbol, price: managed.append((symbol, price)),
+    )
+    monkeypatch.setattr(
+        stark_trader, "evaluate_signal",
+        lambda *args: pytest.fail("No new signal should be evaluated after daily loss limit"),
+    )
+    stark_trader.state["running"] = True
+    stark_trader.state["symbol"] = "BTCUSDT"
+
+    assert stark_trader._run_tick(now_ts=10_000)
+    assert managed == [("BTCUSDT", 100.0)]
+    assert stark_trader.state["running"] is True
+    assert stark_trader.state["entries_paused"] is True
+    assert "NEW ENTRIES PAUSED" in stark_trader.state["last_decision"]
+
+
+def test_dashboard_snapshot_uses_each_positions_own_price_context():
+    stark_trader.state["symbol"] = "BTCUSDT"
+    stark_trader.state["last_price"] = 101.0
+    stark_trader._save_open_position(
+        "BTCUSDT", "LONG", 100.0, 0.0, "btc",
+        "2026-12-27 08:00:00", "AI", 5, 250.0,
+    )
+    stark_trader._save_open_position(
+        "ETHUSDT", "SHORT", 200.0, 0.0, "eth",
+        "2026-12-27 08:01:00", "AI", 5, 250.0,
+    )
+
+    snap, _ = web_server._get_trader_snapshot()
+    by_symbol = {item["symbol"]: item for item in snap["positions"]}
+    assert by_symbol["BTCUSDT"]["last_price"] == 101.0
+    assert by_symbol["ETHUSDT"]["last_price"] == 200.0
