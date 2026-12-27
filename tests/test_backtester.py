@@ -113,3 +113,21 @@ def test_backtest_rejects_non_finite_cost_parameters():
             min_history=1,
             signal_provider=lambda *_: {"signal": "HOLD"},
         )
+
+
+def test_csv_reader_loads_timestamp_strings(tmp_path):
+    from scripts.backtest import read_candles
+
+    path = tmp_path / "candles.csv"
+    path.write_text(
+        "open_time,open,high,low,close,volume,close_time\\n"
+        "1700000000000,100,101,99,100,10,1700000059999\\n"
+        "1700000060000,100,101,99,100,10,1700000119999\\n",
+        encoding="utf-8",
+    )
+    result = run_backtest(
+        read_candles(path),
+        min_history=1,
+        signal_provider=lambda *_: {"signal": "HOLD"},
+    )
+    assert result["candles_used"] == 2
