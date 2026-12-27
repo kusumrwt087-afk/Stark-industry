@@ -1829,3 +1829,174 @@ html, body {
   .candles-wrap { height: 250px; }
   .settings-actions { flex-direction: column; align-items: stretch; }
 }
+
+
+/* Command Center v2 — intelligence panels */
+.pulse-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 14px;
+}
+.pulse-panel {
+  position: relative;
+  min-width: 0;
+  overflow: hidden;
+  background:
+    radial-gradient(ellipse at 100% 0%, rgba(34, 211, 238, 0.075), transparent 48%),
+    var(--surface);
+}
+.pulse-panel .panel-head { position: relative; z-index: 1; }
+.pulse-orbit {
+  width: 34px;
+  height: 34px;
+  flex: 0 0 auto;
+  border: 1px solid rgba(34, 211, 238, 0.45);
+  border-radius: 50%;
+  box-shadow: 0 0 0 6px rgba(34, 211, 238, 0.045), inset 0 0 12px rgba(34, 211, 238, 0.12);
+}
+.pulse-orbit::after {
+  content: "";
+  display: block;
+  width: 7px;
+  height: 7px;
+  margin: 5px 0 0 22px;
+  border-radius: 50%;
+  background: var(--cyan);
+  box-shadow: 0 0 12px var(--cyan);
+}
+.pulse-main {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 15px 0 13px;
+  border-bottom: 1px solid var(--border);
+}
+.pulse-eyebrow,
+.pulse-metrics span,
+.risk-slot-head,
+.intel-timeframes span {
+  color: var(--text-muted);
+  font: 600 9px var(--font-mono);
+  letter-spacing: .08em;
+}
+.pulse-decision {
+  color: var(--cyan);
+  font-size: clamp(15px, 1.6vw, 19px);
+  line-height: 1.35;
+  overflow-wrap: anywhere;
+}
+.pulse-detail {
+  min-height: 34px;
+  margin: 0;
+  color: var(--text-dim);
+  font-size: 11px;
+  line-height: 1.55;
+}
+.pulse-metrics {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 9px;
+  padding-top: 13px;
+}
+.pulse-metrics > div {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  gap: 6px;
+}
+.pulse-metrics b {
+  color: var(--text);
+  font: 600 11px var(--font-mono);
+  overflow-wrap: anywhere;
+}
+.risk-slot-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  margin: 19px 0 9px;
+  letter-spacing: 0;
+  font-family: var(--font-sans);
+  font-size: 11px;
+}
+.risk-slot-head b { color: var(--text); font: 600 12px var(--font-mono); }
+.risk-slot-track {
+  height: 7px;
+  overflow: hidden;
+  border-radius: 99px;
+  background: rgba(148, 163, 184, .12);
+}
+.risk-slot-track span {
+  display: block;
+  width: 0;
+  height: 100%;
+  border-radius: inherit;
+  background: linear-gradient(90deg, #0891b2, #22d3ee);
+  box-shadow: 0 0 12px rgba(34, 211, 238, .35);
+  transition: width .35s ease;
+}
+.pulse-footnote {
+  margin: 13px 0 0;
+  color: var(--text-muted);
+  font-size: 10px;
+  line-height: 1.5;
+}
+.intel-signal-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin: 16px 0 14px;
+}
+.intel-signal {
+  display: inline-flex;
+  align-items: center;
+  border-radius: 99px;
+  padding: 6px 10px;
+  font: 700 10px var(--font-mono);
+  letter-spacing: .06em;
+}
+.intel-confidence { color: var(--text-dim); font-size: 11px; }
+.intel-timeframes {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 7px;
+}
+.intel-timeframes > div {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  padding: 10px 8px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: rgba(6, 10, 18, .42);
+}
+.intel-timeframes b {
+  color: var(--text);
+  font: 600 10px var(--font-mono);
+  overflow-wrap: anywhere;
+}
+.intel-bottom {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+  padding-top: 13px;
+  color: var(--text-muted);
+  font: 9px var(--font-mono);
+}
+.intel-bottom b { color: var(--text-dim); font-weight: 600; }
+@media (max-width: 1120px) {
+  .pulse-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .intelligence-panel { grid-column: 1 / -1; }
+}
+@media (max-width: 640px) {
+  .pulse-grid { grid-template-columns: 1fr; }
+  .intelligence-panel { grid-column: auto; }
+  .pulse-panel { padding: 15px; }
+  .pulse-metrics { gap: 7px; }
+  .pulse-metrics b { font-size: 10px; }
+  .intel-bottom { gap: 8px 10px; }
+  #btnExportTrades { width: 100%; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .risk-slot-track span { transition: none; }
+}
