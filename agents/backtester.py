@@ -153,6 +153,21 @@ def _pnl_pct(side, entry_price, exit_price):
     return (entry_price - exit_price) / entry_price * 100.0
 
 
+def _gap_adjusted_exit(side, exit_tag, trigger_price, candle_open):
+    """Use the candle open when price has gapped through a stop or target trigger."""
+    if exit_tag in ("SL", "TRAIL"):
+        if side == "LONG" and candle_open < trigger_price:
+            return candle_open
+        if side == "SHORT" and candle_open > trigger_price:
+            return candle_open
+    elif exit_tag == "TP":
+        if side == "LONG" and candle_open > trigger_price:
+            return candle_open
+        if side == "SHORT" and candle_open < trigger_price:
+            return candle_open
+    return trigger_price
+
+
 def _close_trade(position, reference_exit, exit_tag, balance, fee_rate, slippage_bps):
     side = position["side"]
     exit_price = _execution_price(reference_exit, side, False, slippage_bps)
@@ -318,15 +333,27 @@ def run_backtest(
                         1.0 + trail_level / 100.0 if side == "LONG"
                         else 1.0 - trail_level / 100.0
                     )
+                reference_exit = _gap_adjusted_exit(
+                    side, tag, trigger, bar["open"]
+                )
                 trade, balance = _close_trade(
-                    position, trigger, tag, balance, fee_rate, slippage_bps
+                    position, reference_exit, tag, balance, fee_rate, slippage_bps
                 )
                 trades.append(trade)
                 equity_curve.append(balance)
                 position = None
                 continue
 
-        if index == len(bars) - 1 or position is not None:
+        if position is not None:
+            unrealized_pct = _pnl_pct(position["side"], position["entry_price"], bar["close"])
+            unrealized_usd = (
+                position["margin"] * (unrealized_pct / 100.0) * position["leverage"]
+            )
+            equity_curve.append(balance + unrealized_usd)
+            continue
+
+        if index == len(bars) - 1:
+            equity_curve.append(balance)
             continue
 
         one_minute_rows = [_binance_row(item) for item in bars[max(0, index - 29):index + 1]]
@@ -352,6 +379,7 @@ def run_backtest(
                 "entry_fee": entry_fee,
                 "peak_pnl_pct": 0.0,
             }
+        equity_curve.append(balance)
 
     if position is not None:
         last_bar = bars[-1]
