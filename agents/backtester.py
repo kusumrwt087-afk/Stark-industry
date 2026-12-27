@@ -224,8 +224,8 @@ def run_backtest(
     trailing_drop_ratio = _finite_number(trailing_drop_ratio, "trailing_drop_ratio")
     fee_rate = _finite_number(fee_rate, "fee_rate")
     slippage_bps = _finite_number(slippage_bps, "slippage_bps")
-    if initial_balance <= 0 or min_history < 1 or isinstance(min_history, bool):
-        raise ValueError("initial_balance and min_history must be positive")
+    if initial_balance <= 0 or isinstance(min_history, bool) or not isinstance(min_history, int) or min_history < 1:
+        raise ValueError("initial_balance must be positive and min_history must be a positive integer")
     if isinstance(leverage, bool) or not isinstance(leverage, int) or not 1 <= leverage <= 100:
         raise ValueError("leverage must be an integer from 1 to 100")
     if isinstance(max_open_positions, bool) or not isinstance(max_open_positions, int) or max_open_positions < 1:
@@ -256,10 +256,21 @@ def run_backtest(
     position = None
     warmup = max(1, int(min_history))
 
-    for index in range(warmup - 1, len(bars) - 1):
+    completed_15m = _completed_15m_candles(bars)
+    next_15m_index = 0
+    available_15m = []
+
+    for index in range(warmup - 1, len(bars)):
         bar = bars[index]
-        next_bar = bars[index + 1]
-        position = None if position is not None and position.get("closed") else position
+        current_close_time = bar["close_time"]
+        if current_close_time is None:
+            current_close_time = bar["open_time"] + MINUTE_MS - 1
+        while (
+            next_15m_index < len(completed_15m)
+            and completed_15m[next_15m_index][6] <= current_close_time
+        ):
+            available_15m.append(completed_15m[next_15m_index])
+            next_15m_index += 1
 
         if position is not None:
             position["last_time"] = bar["open_time"]
@@ -307,16 +318,18 @@ def run_backtest(
                 position = None
                 continue
 
-        one_minute_rows = [_binance_row(item) for item in bars[max(0, index - 999):index + 1]]
-        fifteen_minute_rows = _completed_15m_candles(bars[:index + 1])[-30:]
-        decision = signal_provider(one_minute_rows[-30:], fifteen_minute_rows)
+        if index == len(bars) - 1 or position is not None:
+            continue
+
+        one_minute_rows = [_binance_row(item) for item in bars[max(0, index - 29):index + 1]]
+        decision = signal_provider(one_minute_rows, available_15m[-30:])
         signal = str((decision or {}).get("signal", "HOLD")).upper()
         if signal not in ("BUY", "SELL", "HOLD"):
             raise ValueError("signal_provider must return BUY, SELL, or HOLD")
 
-        if position is None and signal in ("BUY", "SELL"):
+        if signal in ("BUY", "SELL"):
             side = "LONG" if signal == "BUY" else "SHORT"
-            entry_reference = next_bar["open"]
+            entry_reference = bars[index + 1]["open"]
             entry_price = _execution_price(entry_reference, side, True, slippage_bps)
             margin = balance / max_open_positions
             entry_fee = margin * leverage * fee_rate
