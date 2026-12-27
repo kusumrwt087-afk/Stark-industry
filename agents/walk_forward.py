@@ -9,7 +9,7 @@ from __future__ import annotations
 import math
 from typing import Callable, Iterable, Optional
 
-from agents.backtester import _prepare_candles, _metrics, _binance_row, run_backtest
+from agents.backtester import _prepare_candles, _binance_row, run_backtest
 
 
 def _positive_int(value, name):
@@ -66,8 +66,8 @@ def run_walk_forward(
 ):
     """Evaluate non-overlapping test windows after historical warm-up.
 
-    The first signal in each fold is evaluated on the last warm-up candle;
-    any resulting entry occurs at the next candle open, inside the test window.
+    The first signal in each fold is evaluated on the first test candle;
+    any resulting entry occurs at the following candle open.
     Each fold starts with independent virtual capital. No parameter fitting or
     strategy optimization is performed by this evaluator.
     """
@@ -87,6 +87,9 @@ def run_walk_forward(
     if len(bars) < warmup_bars + 2:
         raise ValueError("not enough closed candles for warm-up and at least one test entry")
 
+    options = dict(backtest_options)
+    options.pop("min_history", None)  # warmup_bars owns the fold boundary
+
     folds = []
     fold_number = 1
     test_start = warmup_bars
@@ -96,14 +99,14 @@ def run_walk_forward(
             break
 
         # Prefix includes only data available by this fold's test end.
-        # min_history delays all signals until the final warm-up candle.
+        # min_history delays all signals until the first test candle.
         prefix = [_binance_row(row) for row in bars[:test_end]]
         result = run_backtest(
             prefix,
             initial_balance=initial_balance,
             min_history=test_start + 1,
             signal_provider=signal_provider,
-            **backtest_options,
+            **options,
         )
         folds.append({
             "fold": fold_number,
