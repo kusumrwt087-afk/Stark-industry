@@ -1496,5 +1496,8 @@
     setupChartHover();
     setupCandlesHover();
     startRealtime();
+    // The overview is the initial active view, so hydrate its panels on first load.
+    loadScanner();
+    loadPerformanceAnalytics();
   });
 })();
