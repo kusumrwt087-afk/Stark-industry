@@ -188,12 +188,18 @@ Backtest results are historical simulations, not predictions or guarantees. They
 
 ---
 
+## Stark Omega Engine (Experimental / Separate)
+
+`stark_omega_engine.py` is an isolated reflection-memory and virtual-risk research helper. It is not currently wired into Stark Trader's live signal or position-management path. Its reflection success rate describes stored reflection scores only; it is **not** a historical trading win rate and must not be interpreted as evidence of strategy profitability. Its position-sizing helper returns a capped virtual risk budget, not an exchange order quantity.
+
+---
+
 ## About Stark Trader
 
 > **Disclaimer:** Stark Trader is a **paper-trading simulator** only. It starts with a virtual balance of `$1,000.00`, fetches public Binance market data (no exchange API keys needed), and does **not** execute real orders.
 
 - **Signals (AI + Technical Fallback):** Evaluates completed 1m candles with RSI(14), EMA(10/20), 5-bar momentum, and volume ratio. The AI also receives 5m/15m/1h EMA trend context plus 15m Wilder ADX and ATR% regime context; incomplete or conflicting timeframes are explicitly marked and the prompt instructs the model to treat confidence as a bounded score, not a probability. The live signal path excludes Binance candles whose close time has not passed. If AI keys are unavailable, rate-limited, or return invalid JSON/confidence, it falls back to the existing rule-based EMA crossover / momentum / RSI strategy (`TECH_FALLBACK`). The deterministic historical backtester continues to evaluate the technical fallback only; it does not claim to reproduce live AI decisions.
-- **Exit rules:** Persisted settings control take-profit, stop-loss, and trailing activation (defaults: `+0.6%`, `-0.3%`, and `+0.4%`; trailing closes after a 50% retrace). The daily realized-loss cap blocks new entries and pauses the trader with an event-feed warning.
+- **Exit rules:** Persisted settings control take-profit, stop-loss, and trailing activation (defaults: `+0.6%`, `-0.3%`, and `+0.4%`; trailing closes after a 50% retrace). The daily realized-loss cap blocks **new entries** while the loop continues managing existing open paper positions; the dashboard shows the entry-pause state and the event feed records the warning.
 - **Multi-position paper trading:** Scans configured symbols independently and can hold up to four distinct-symbol positions concurrently (configurable to three or four). Each entry reserves an explicit share of available paper capital; notional exposure is margin multiplied by the selected 5x, 10x, or 20x leverage. Realized and unrealized P&L are calculated against each trade's margin and leverage.
 - **Persistence:** Closed trades, paper balance, and all **open positions** (including per-trade margin, leverage, entry price, strategy, reason, and peak P&L) are persisted in `stark_memory.db` (ignored by `.gitignore`) and survive restarts. Existing single-position databases are migrated automatically.
 - **Settings & scanner:** Validated risk settings, leverage, position limit, and scanner symbol preferences are persisted in SQLite; changes are applied by the running trader without restarting it.
