@@ -45,7 +45,7 @@ Stark-industry/
 ## Setup
 
 ### Prerequisites
-- **Python 3.8+** (`stark_agent.py` CLI uses only the Python standard library; `web_server.py` dashboard uses `flask>=3.0.0`)
+- **Python 3.9+** (`stark_agent.py` CLI uses only the Python standard library; `web_server.py` dashboard uses `flask>=3.0.0`)
 - At least one **Gemini** or **OpenRouter** API key
 
 ### 1. Clone the repository
