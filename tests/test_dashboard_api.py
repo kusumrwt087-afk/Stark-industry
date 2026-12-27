@@ -358,3 +358,70 @@ def test_dashboard_rejects_oversized_request_bodies():
         content_type="application/json",
     )
     assert response.status_code == 413
+
+
+def test_ai_signal_rejects_out_of_range_confidence(monkeypatch):
+    monkeypatch.setattr(
+        stark_trader.ai_brain,
+        "ask",
+        lambda *args, **kwargs: '{"signal":"BUY","confidence":9999,"reason":"bad"}',
+    )
+    fallback = {
+        "signal": "HOLD",
+        "confidence": 50,
+        "reason": "safe fallback",
+        "source": "TECH_FALLBACK",
+    }
+    monkeypatch.setattr(stark_trader, "evaluate_technical_signal", lambda indicators: fallback)
+
+    result = stark_trader.evaluate_signal("BTCUSDT", {"price": 1}, [])
+    assert result == fallback
+
+
+def test_ai_signal_rejects_non_finite_confidence(monkeypatch):
+    monkeypatch.setattr(
+        stark_trader.ai_brain,
+        "ask",
+        lambda *args, **kwargs: '{"signal":"BUY","confidence":NaN,"reason":"bad"}',
+    )
+    fallback = {"signal": "HOLD", "confidence": 50, "reason": "fallback", "source": "TECH_FALLBACK"}
+    monkeypatch.setattr(stark_trader, "evaluate_technical_signal", lambda indicators: fallback)
+
+    assert stark_trader.evaluate_signal("BTCUSDT", {"price": 1}, []) == fallback
+
+
+def test_trader_rejects_invalid_market_symbols_without_network(monkeypatch):
+    monkeypatch.setattr(
+        stark_trader,
+        "get_crypto_price",
+        lambda symbol: pytest.fail("network must not be called for invalid symbols"),
+    )
+    assert "Invalid symbol" in stark_trader.start("BTC/USDT?bad")
+    assert stark_trader.get_klines("BTC/USDT?bad", "1m", 30) == []
+    assert stark_trader.get_klines("BTCUSDT", "1h", 30) == []
+
+
+def test_event_logging_is_safe_inside_state_lock():
+    with stark_trader._lock:
+        stark_trader._log_event("nested lock regression")
+    assert "nested lock regression" in stark_trader.events(1)
+
+
+def test_settings_reject_non_finite_numbers():
+    client = web_server.app.test_client()
+    response = client.post(
+        "/api/settings",
+        data='{"tp_pct": Infinity}',
+        content_type="application/json",
+    )
+    assert response.status_code == 400
+
+
+def test_indicator_endpoint_rejects_invalid_symbol_without_network(monkeypatch):
+    monkeypatch.setattr(
+        stark_trader,
+        "get_klines",
+        lambda *args: pytest.fail("network must not be called for invalid symbols"),
+    )
+    response = web_server.app.test_client().get("/api/trader/indicators?symbol=BTC/USDT")
+    assert response.status_code == 400
