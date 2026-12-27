@@ -1,6 +1,7 @@
 import json
 import math
 import os
+import re
 import sqlite3
 import threading
 import time
@@ -438,7 +439,7 @@ def get_recent_trades(limit=5):
 
 def get_crypto_price(symbol):
     symbol = str(symbol or "").strip().upper()
-    if not __import__("re").fullmatch(r"[A-Z0-9]{2,15}USDT", symbol):
+    if not re.fullmatch(r"[A-Z0-9]{2,15}USDT", symbol):
         return None
     url = f"https://api.binance.com/api/v3/ticker/price?symbol={symbol}"
     for _ in range(3):
