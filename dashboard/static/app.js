@@ -278,7 +278,8 @@
     $("chartEmpty").hidden = curve.length > 1;
     if (state.view === "overview") drawEquityChart();
 
-    // Live paper-account guardrails
+    // Live system pulse and paper-account guardrails
+    renderSystemPulse(data);
     renderRiskMonitor(t);
 
     // Open Position
@@ -301,6 +302,25 @@
     }
   }
 
+
+  function renderSystemPulse(data) {
+    const trader = data.trader || {};
+    const ai = data.ai || {};
+    const ready = Number(ai.gemini_ready || 0) + Number(ai.openrouter_ready || 0);
+    const total = Number(ai.gemini_keys || 0) + Number(ai.openrouter_keys || 0);
+    const paused = !!trader.entries_paused;
+    const decision = String(trader.last_decision || "WAITING FOR TELEMETRY");
+    $("pulseDecision").textContent = decision.slice(0, 88);
+    $("pulseDecisionDetail").textContent = paused
+      ? "Daily-loss guard is active. New paper entries are paused while open positions continue to be managed."
+      : trader.last_decision
+        ? "Latest update from the strategy loop. Signal confidence is a score, not a probability."
+        : "No completed strategy decision has been reported yet.";
+    $("pulseAiState").textContent = ready ? `${ready} / ${total} READY` : total ? "NO READY KEYS" : "NOT CONFIGURED";
+    $("pulseAiState").className = ready ? "text-emerald" : "text-amber";
+    $("pulseStrategy").textContent = trader.strategy_mode || "IDLE";
+    $("pulseLastCheck").textContent = trader.last_check_time || "—";
+  }
 
   function renderRiskMonitor(trader) {
     const positions = trader.active_positions || (trader.open_position ? [trader.open_position] : []);
@@ -1067,6 +1087,37 @@
       .join("");
   }
 
+  function exportTradesCsv() {
+    if (!state.trades.length) {
+      toast("No filtered trade rows to export.", "info");
+      return;
+    }
+    const columns = [
+      ["timestamp", "Timestamp"], ["symbol", "Symbol"], ["side", "Side"],
+      ["entry_price", "Entry Price"], ["exit_price", "Exit Price"],
+      ["pnl_pct", "P&L Percent"], ["pnl_usd", "P&L USD"],
+      ["leverage", "Leverage"], ["margin", "Virtual Margin"],
+      ["result", "Result"], ["reason", "Exit Reason"]
+    ];
+    const quote = (value) => {
+      const raw = String(value ?? "");
+      const safe = typeof value === "string" && /^[\\s]*[=+@-]/.test(raw) ? `'${raw}` : raw;
+      return `"${safe.replace(/"/g, '""')}"`;
+    };
+    const rows = [columns.map(([, label]) => quote(label)).join(",")];
+    state.trades.forEach((trade) => rows.push(columns.map(([key]) => quote(trade[key])).join(",")));
+    const blob = new Blob(["\uFEFF" + rows.join("\r\n")], { type: "text/csv;charset=utf-8" });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = `stark-paper-trades-${new Date().toISOString().slice(0, 10)}.csv`;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    URL.revokeObjectURL(url);
+    toast(`Exported ${state.trades.length} filtered paper trade(s).`, "ok");
+  }
+
   /* ================= Safe Markdown Renderer (Chat) ================= */
   function renderMarkdown(raw) {
     const src = String(raw || "");
@@ -1438,6 +1489,7 @@
 
     // Terminal filters & sorting
     $("btnRefreshIndicators").addEventListener("click", () => loadIndicators(true));
+    $("btnExportTrades").addEventListener("click", exportTradesCsv);
     ["filterSymbol", "filterSide", "filterResult"].forEach((id) => {
       $(id).addEventListener("input", loadTrades);
       $(id).addEventListener("change", loadTrades);

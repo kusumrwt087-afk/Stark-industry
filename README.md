@@ -156,6 +156,8 @@ Dashboard views:
 - **Settings** — SQLite-persisted take-profit, stop-loss, trailing activation, daily loss cap, analysis interval, scanner pairs, 5x/10x/20x leverage, and a 3- or 4-position limit.
 - **AI Console** — Interactive chat wired to `core/ai_brain.py` and the Auto-Router with route badges, quick prompt chips, Markdown + copyable code blocks, and Clear Memory.
 - **Keys Health** — One-click `ai_brain.test_keys()` probe showing fully masked keys, active model, latency (`ms`), error category, and fallback chains (raw API keys are **never** exposed to the browser).
+- **System Pulse** — Live strategy decision, AI key readiness, strategy mode, and last analysis time.
+- **Trade CSV Export** — Downloads the currently filtered trade-history rows with timestamps, prices, P&L, virtual margin, leverage, result, and exit reason.
 
 The dashboard and trader run directly on Python/Flask with no Node/npm build step and no JavaScript CDN dependencies. Public Binance market data is briefly cached to limit requests. The running trader scans the configured pairs while managing every open position independently. `.env` and SQLite database files remain ignored by Git.
 
@@ -206,3 +208,14 @@ Backtest results are historical simulations, not predictions or guarantees. They
 - **Persistence:** Closed trades, paper balance, and all **open positions** (including per-trade margin, leverage, entry price, strategy, reason, and peak P&L) are persisted in `stark_memory.db` (ignored by `.gitignore`) and survive restarts. Existing single-position databases are migrated automatically.
 - **Settings & scanner:** Validated risk settings, leverage, position limit, and scanner symbol preferences are persisted in SQLite; changes are applied by the running trader without restarting it.
 - **Clean terminal output:** Background alerts are queued and displayed cleanly before the next prompt (and viewable via `trade log`) so active typing is never interrupted.
+
+
+### Out-of-sample walk-forward evaluation (Research Only)
+
+For a more realistic consistency check, use the walk-forward runner to replay non-overlapping test windows. Earlier candles are indicator warm-up only; signals begin inside each test window, entries use the next candle open, and each fold starts with independent virtual capital.
+
+```bash
+python3 scripts/walk_forward.py candles.csv --warmup-bars 300 --test-bars 1440 --output walk-forward.json
+```
+
+The report includes per-fold results plus aggregate trade statistics, worst/best fold return, maximum fold drawdown, and fees. Fold returns are independent simulations, not a compounded portfolio curve. This evaluator does not optimize parameters, call AI providers, connect accounts, or place orders. It is a research diagnostic—not a profitability guarantee.
