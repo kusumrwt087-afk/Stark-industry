@@ -156,6 +156,8 @@ Dashboard views:
 - **Settings** — SQLite-persisted take-profit, stop-loss, trailing activation, daily loss cap, analysis interval, scanner pairs, 5x/10x/20x leverage, and a 3- or 4-position limit.
 - **AI Console** — Interactive chat wired to `core/ai_brain.py` and the Auto-Router with route badges, quick prompt chips, Markdown + copyable code blocks, and Clear Memory.
 - **Keys Health** — One-click `ai_brain.test_keys()` probe showing fully masked keys, active model, latency (`ms`), error category, and fallback chains (raw API keys are **never** exposed to the browser).
+- **System Pulse** — Live strategy decision, AI key readiness, strategy mode, and last analysis time in one compact status panel.
+- **Trade CSV Export** — Downloads the currently filtered trade-history rows with timestamps, prices, P&L, virtual margin, leverage, result, and exit reason.
 
 The dashboard and trader run directly on Python/Flask with no Node/npm build step and no JavaScript CDN dependencies. Public Binance market data is briefly cached to limit requests. The running trader scans the configured pairs while managing every open position independently. `.env` and SQLite database files remain ignored by Git.
 
