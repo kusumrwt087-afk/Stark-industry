@@ -158,7 +158,7 @@ def test_backtester_rejects_missing_minute_data():
 def test_stop_gap_fills_at_the_worse_candle_open():
     rows = [
         candle(0, 100, 100, 100, 100),
-        candle(1, 100, 101, 100, 100),
+        candle(1, 100, 100.1, 100, 100),
         candle(2, 95, 96, 94, 95),
         candle(3, 95, 95, 95, 95),
     ]
