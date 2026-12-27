@@ -1852,3 +1852,78 @@ body{background-image:radial-gradient(ellipse at 15% 0%,rgba(34,211,238,.055),tr
 @media(max-width:1120px){.insight-grid{grid-template-columns:1fr}}
 @media(max-width:520px){.performance-grid,.regime-grid{grid-template-columns:repeat(2,minmax(0,1fr))}.monitor-stat,.performance-stat,.regime-cell{padding:10px}}
 @media(prefers-reduced-motion:reduce){*,*::before,*::after{scroll-behavior:auto!important;animation-duration:.01ms!important;animation-iteration-count:1!important;transition-duration:.01ms!important}}
+
+
+/* Live system pulse and export controls */
+.insight-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+.pulse-system-panel {
+  position: relative;
+  overflow: hidden;
+  background:
+    radial-gradient(ellipse at 100% 0%, rgba(34, 211, 238, .09), transparent 52%),
+    var(--surface);
+}
+.pulse-orbit {
+  width: 32px;
+  height: 32px;
+  flex: 0 0 auto;
+  border: 1px solid rgba(34, 211, 238, .48);
+  border-radius: 50%;
+  box-shadow: 0 0 0 6px rgba(34, 211, 238, .045), inset 0 0 12px rgba(34, 211, 238, .12);
+}
+.pulse-orbit::after {
+  content: "";
+  display: block;
+  width: 7px;
+  height: 7px;
+  margin: 5px 0 0 21px;
+  border-radius: 50%;
+  background: var(--cyan);
+  box-shadow: 0 0 12px var(--cyan);
+}
+.pulse-system-main {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 15px 0 13px;
+  border-bottom: 1px solid var(--border);
+}
+.pulse-eyebrow,
+.pulse-system-metrics span {
+  color: var(--text-muted);
+  font: 600 9px var(--font-mono);
+  letter-spacing: .07em;
+}
+.pulse-system-main strong {
+  color: var(--cyan);
+  font-size: 15px;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+.pulse-system-main p {
+  min-height: 32px;
+  margin: 0;
+  color: var(--text-dim);
+  font-size: 11px;
+  line-height: 1.5;
+}
+.pulse-system-metrics {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+  padding-top: 13px;
+}
+.pulse-system-metrics > div { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
+.pulse-system-metrics b {
+  color: var(--text);
+  font: 600 10px var(--font-mono);
+  overflow-wrap: anywhere;
+}
+@media (max-width: 1120px) {
+  .insight-grid { grid-template-columns: 1fr; }
+}
+@media (max-width: 520px) {
+  .pulse-system-metrics { gap: 6px; }
+  .pulse-system-metrics b { font-size: 9px; }
+  #btnExportTrades { width: 100%; }
+}
