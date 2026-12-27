@@ -117,3 +117,36 @@ def test_missing_higher_timeframe_data_is_marked_incomplete():
     assert result["trend_5m"] == "UNKNOWN"
     assert result["trend_1h"] == "UNKNOWN"
     assert result["mtf_alignment"] == "INCOMPLETE"
+
+
+
+def test_market_price_rejects_malformed_symbol_without_network(monkeypatch):
+    monkeypatch.setattr(
+        stark_trader.urllib.request, "urlopen",
+        lambda *args, **kwargs: pytest.fail("network must not be called"),
+    )
+    assert stark_trader.get_crypto_price("BTC/USDT") is None
+    assert stark_trader.get_crypto_price("BTCUSDT?") is None
+
+
+@pytest.mark.parametrize(
+    "symbol,interval,limit",
+    [
+        ("BTC/USDT", "1m", 30),
+        ("BTCUSDT", "10m", 30),
+        ("BTCUSDT", "1m", 0),
+        ("BTCUSDT", "1m", True),
+        ("BTCUSDT", "1m", 1001),
+    ],
+)
+def test_kline_request_validates_symbol_interval_and_limit(symbol, interval, limit):
+    with pytest.raises(ValueError):
+        stark_trader.get_klines(symbol, interval, limit)
+
+
+def test_start_rejects_malformed_symbol_without_network(monkeypatch):
+    monkeypatch.setattr(
+        stark_trader, "get_crypto_price",
+        lambda symbol: pytest.fail("network must not be called"),
+    )
+    assert "Invalid symbol" in stark_trader.start("BTC/USDT")
