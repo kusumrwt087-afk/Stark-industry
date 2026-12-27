@@ -165,6 +165,62 @@
             </article>
           </div>
 
+          <!-- System intelligence / risk overview -->
+          <section class="pulse-grid" aria-label="System intelligence and paper risk overview">
+            <article class="panel glass-card pulse-panel">
+              <div class="panel-head">
+                <div><h2 class="panel-title">System Pulse</h2><p class="panel-sub">Live runtime, AI routing and strategy state</p></div>
+                <span class="pulse-orbit" aria-hidden="true"></span>
+              </div>
+              <div class="pulse-main">
+                <span class="pulse-eyebrow">LAST STRATEGY DECISION</span>
+                <strong class="pulse-decision mono" id="pulseDecision">WAITING FOR TELEMETRY</strong>
+                <p class="pulse-detail" id="pulseDecisionDetail">The dashboard will summarize the latest paper-trader decision here.</p>
+              </div>
+              <div class="pulse-metrics">
+                <div><span>AI ROUTER</span><b id="pulseAiState">CHECKING</b></div>
+                <div><span>STRATEGY</span><b class="mono" id="pulseStrategy">IDLE</b></div>
+                <div><span>LAST CHECK</span><b class="mono" id="pulseLastCheck">—</b></div>
+              </div>
+            </article>
+            <article class="panel glass-card pulse-panel">
+              <div class="panel-head">
+                <div><h2 class="panel-title">Paper Risk Guard</h2><p class="panel-sub">Virtual exposure and safety controls</p></div>
+                <span class="state-chip chip-idle" id="riskGuardState">STANDBY</span>
+              </div>
+              <div class="risk-slot-head"><span>Open paper positions</span><b class="mono" id="riskSlots">0 / 4</b></div>
+              <div class="risk-slot-track"><span id="riskSlotsFill"></span></div>
+              <div class="pulse-metrics">
+                <div><span>LEVERAGE</span><b class="mono" id="riskLeverage">—</b></div>
+                <div><span>ENTRY GATE</span><b id="riskEntryGate">OPEN</b></div>
+                <div><span>VIRTUAL BALANCE</span><b class="mono" id="riskBalance">$1,000.00</b></div>
+              </div>
+              <p class="pulse-footnote">Simulation only · no exchange orders are sent.</p>
+            </article>
+            <article class="panel glass-card pulse-panel intelligence-panel">
+              <div class="panel-head">
+                <div><h2 class="panel-title">Market Intelligence</h2><p class="panel-sub" id="intelMeta">Multi-timeframe context · closed candles</p></div>
+                <button class="btn btn-secondary btn-sm" id="btnRefreshIntel" type="button">Refresh</button>
+              </div>
+              <div class="intel-signal-row">
+                <span class="intel-signal signal-hold" id="intelSignal">NO SIGNAL</span>
+                <span class="mono intel-confidence" id="intelConfidence">—</span>
+              </div>
+              <div class="intel-timeframes">
+                <div><span>5 MIN</span><b id="intel5m">—</b></div>
+                <div><span>15 MIN</span><b id="intel15m">—</b></div>
+                <div><span>1 HOUR</span><b id="intel1h">—</b></div>
+              </div>
+              <div class="intel-bottom">
+                <span>ALIGNMENT <b id="intelAlignment">—</b></span>
+                <span>REGIME <b id="intelRegime">—</b></span>
+                <span>ADX <b id="intelAdx">—</b></span>
+                <span>ATR <b id="intelAtr">—</b></span>
+              </div>
+              <p class="pulse-footnote" id="intelReason">Refresh to load market context for the selected pair.</p>
+            </article>
+          </section>
+
           <!-- Equity Chart + Open Position -->
           <div class="overview-grid">
             <article class="panel glass-card chart-panel">
@@ -302,6 +358,7 @@
                   <p class="panel-sub" id="tradeCountMeta">0 closed trade(s)</p>
                 </div>
                 <div class="filter-bar">
+                  <button type="button" class="btn btn-secondary btn-sm" id="btnExportTrades" title="Download the currently filtered trade rows as CSV">Export CSV</button>
                   <input type="text" id="filterSymbol" class="input input-sm mono" placeholder="Symbol..." aria-label="Filter by symbol">
                   <select id="filterSide" class="input input-sm" aria-label="Filter by side">
                     <option value="">All Sides</option>
