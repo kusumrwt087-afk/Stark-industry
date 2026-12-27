@@ -1,6 +1,7 @@
 import json
 import math
 import os
+import re
 import sqlite3
 import threading
 import time
@@ -35,6 +36,7 @@ DEFAULT_SETTINGS = {
 
 state = {
     "running": False,
+    "entries_paused": False,
     "symbol": "BTCUSDT",
     "balance": INITIAL_BALANCE,
     "position": None,
@@ -435,28 +437,57 @@ def get_recent_trades(limit=5):
         conn.close()
 
 
+def _normalize_symbol(symbol, append_quote=False):
+    if not isinstance(symbol, str):
+        return ""
+    normalized = symbol.strip().upper()
+    if append_quote and normalized and not normalized.endswith("USDT"):
+        normalized += "USDT"
+    return normalized if re.fullmatch(r"[A-Z0-9]{2,15}USDT", normalized) else ""
+
+
 def get_crypto_price(symbol):
-    url = f"https://api.binance.com/api/v3/ticker/price?symbol={symbol.upper()}"
+    normalized = _normalize_symbol(symbol)
+    if not normalized:
+        return None
+    url = f"https://api.binance.com/api/v3/ticker/price?symbol={normalized}"
     for _ in range(3):
         try:
-            req = urllib.request.Request(url, headers={'User-Agent': 'Mozilla/5.0'})
+            req = urllib.request.Request(url, headers={"User-Agent": "StarkIndustry/1.2"})
             with urllib.request.urlopen(req, timeout=5) as resp:
-                return float(json.loads(resp.read().decode())['price'])
+                payload = json.loads(resp.read().decode())
+            price = float(payload["price"])
+            return price if math.isfinite(price) and price > 0 else None
         except Exception:
             time.sleep(1)
     return None
 
 
 def get_klines(symbol, interval="1m", limit=30):
+    normalized = _normalize_symbol(symbol)
+    allowed_intervals = {
+        "1m", "3m", "5m", "15m", "30m", "1h", "2h", "4h", "6h",
+        "8h", "12h", "1d", "3d", "1w", "1M",
+    }
+    if not normalized:
+        raise ValueError("symbol must be a valid Binance USDT pair")
+    if interval not in allowed_intervals:
+        raise ValueError("unsupported Binance kline interval")
+    if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= 1000:
+        raise ValueError("kline limit must be an integer between 1 and 1000")
+
     url = (
-        f"https://api.binance.com/api/v3/klines"
-        f"?symbol={symbol.upper()}&interval={interval}&limit={limit}"
+        "https://api.binance.com/api/v3/klines"
+        f"?symbol={normalized}&interval={interval}&limit={limit}"
     )
     for _ in range(3):
         try:
-            req = urllib.request.Request(url, headers={'User-Agent': 'Mozilla/5.0'})
+            req = urllib.request.Request(url, headers={"User-Agent": "StarkIndustry/1.2"})
             with urllib.request.urlopen(req, timeout=5) as resp:
-                return json.loads(resp.read().decode())
+                payload = json.loads(resp.read().decode())
+            if isinstance(payload, list):
+                return payload
+            return []
         except Exception:
             time.sleep(1)
     return []
@@ -473,7 +504,7 @@ def calculate_rsi(prices, period=14):
         else:
             losses -= diff
     if losses == 0:
-        return 100.0
+        return 50.0 if gains == 0 else 100.0
     rs = (gains / period) / (losses / period)
     return 100.0 - (100.0 / (1.0 + rs))
 
@@ -498,11 +529,167 @@ def calc_unrealized_pnl(position, entry_price, current_price):
     return ((entry_price - current_price) / entry_price) * 100.0
 
 
-def compute_indicators(k1m, k15m):
-    """Compute technical indicators from 1m and 15m Binance klines."""
-    c1m = [float(k[4]) for k in k1m]
-    v1m = [float(k[5]) for k in k1m]
-    c15m = [float(k[4]) for k in k15m]
+def _closed_klines(rows, now_ms=None):
+    """Exclude Binance candles that have not closed yet; keep legacy rows without close_time."""
+    if now_ms is None:
+        now_ms = int(time.time() * 1000)
+    closed = []
+    for row in rows or []:
+        if not isinstance(row, (list, tuple)) or len(row) < 6:
+            continue
+        if len(row) > 6 and row[6] not in (None, ""):
+            try:
+                close_time = int(row[6])
+            except (TypeError, ValueError, OverflowError):
+                continue
+            if close_time >= now_ms:
+                continue
+        closed.append(row)
+    return closed
+
+
+def _valid_ohlcv_rows(rows):
+    """Check OHLCV shape, finiteness, positive prices, and candle consistency."""
+    if not isinstance(rows, (list, tuple)) or not rows:
+        return False
+    for row in rows:
+        if not isinstance(row, (list, tuple)) or len(row) < 6:
+            return False
+        try:
+            opened, high, low, close, volume = (
+                float(row[1]), float(row[2]), float(row[3]),
+                float(row[4]), float(row[5]),
+            )
+        except (TypeError, ValueError, OverflowError):
+            return False
+        if not all(math.isfinite(value) for value in (opened, high, low, close, volume)):
+            return False
+        if min(opened, high, low, close) <= 0 or volume < 0:
+            return False
+        if high < max(opened, close, low) or low > min(opened, close, high):
+            return False
+    return True
+
+
+def _timeframe_trend(rows, period=20):
+    """Return a conservative EMA trend label, or UNKNOWN when history is insufficient."""
+    if not rows or len(rows) < period or not _valid_ohlcv_rows(rows):
+        return "UNKNOWN"
+    try:
+        closes = [float(row[4]) for row in rows]
+    except (IndexError, TypeError, ValueError, OverflowError):
+        return "UNKNOWN"
+    if not all(math.isfinite(value) and value > 0 for value in closes):
+        return "UNKNOWN"
+    ema = calculate_ema(closes, period)
+    spread = (closes[-1] - ema) / ema if ema > 0 else 0.0
+    if abs(spread) < 0.0005:
+        return "NEUTRAL"
+    return "BULLISH" if spread > 0 else "BEARISH"
+
+
+def _calculate_adx_atr(rows, period=14):
+    """Calculate Wilder ADX and ATR% from OHLC candles; return (None, None) if short."""
+    if not rows or len(rows) < (period * 2 + 1):
+        return None, None
+    try:
+        opens = [float(row[1]) for row in rows]
+        highs = [float(row[2]) for row in rows]
+        lows = [float(row[3]) for row in rows]
+        closes = [float(row[4]) for row in rows]
+    except (IndexError, TypeError, ValueError, OverflowError):
+        return None, None
+    if not all(
+        math.isfinite(value) and value > 0
+        for value in opens + highs + lows + closes
+    ):
+        return None, None
+    if any(
+        high < max(opened, close, low) or low > min(opened, close, high)
+        for opened, high, low, close in zip(opens, highs, lows, closes)
+    ):
+        return None, None
+
+    true_ranges, plus_dm, minus_dm = [], [], []
+    for index in range(1, len(rows)):
+        up_move = highs[index] - highs[index - 1]
+        down_move = lows[index - 1] - lows[index]
+        true_ranges.append(max(
+            highs[index] - lows[index],
+            abs(highs[index] - closes[index - 1]),
+            abs(lows[index] - closes[index - 1]),
+        ))
+        plus_dm.append(up_move if up_move > down_move and up_move > 0 else 0.0)
+        minus_dm.append(down_move if down_move > up_move and down_move > 0 else 0.0)
+
+    smooth_tr = sum(true_ranges[:period])
+    smooth_plus = sum(plus_dm[:period])
+    smooth_minus = sum(minus_dm[:period])
+    dx_values = []
+    for index in range(period - 1, len(true_ranges)):
+        if index >= period:
+            smooth_tr += true_ranges[index] - smooth_tr / period
+            smooth_plus += plus_dm[index] - smooth_plus / period
+            smooth_minus += minus_dm[index] - smooth_minus / period
+        if smooth_tr <= 0:
+            dx_values.append(0.0)
+            continue
+        plus_di = 100.0 * smooth_plus / smooth_tr
+        minus_di = 100.0 * smooth_minus / smooth_tr
+        denominator = plus_di + minus_di
+        dx_values.append(
+            100.0 * abs(plus_di - minus_di) / denominator if denominator else 0.0
+        )
+
+    if len(dx_values) < period:
+        return None, None
+    adx = sum(dx_values[:period]) / period
+    for dx in dx_values[period:]:
+        adx = ((adx * (period - 1)) + dx) / period
+    atr_pct = (smooth_tr / period) / closes[-1] * 100.0
+    return adx, atr_pct
+
+
+def _mtf_alignment(trend_5m, trend_15m, trend_1h):
+    """Summarize directional agreement without treating neutral/unknown as confirmation."""
+    trends = (trend_5m, trend_15m, trend_1h)
+    if all(value == "BULLISH" for value in trends):
+        return "BULLISH"
+    if all(value == "BEARISH" for value in trends):
+        return "BEARISH"
+    if "UNKNOWN" in trends:
+        return "INCOMPLETE"
+    return "MIXED"
+
+
+def _market_regime(adx, trend_15m, trend_1h):
+    """Classify broad conditions; this is context, not a standalone trade signal."""
+    if adx is None or not math.isfinite(adx):
+        return "UNKNOWN"
+    if adx < 20:
+        return "RANGING"
+    if adx >= 25 and trend_15m == "BULLISH" and trend_1h == "BULLISH":
+        return "TRENDING_UP"
+    if adx >= 25 and trend_15m == "BEARISH" and trend_1h == "BEARISH":
+        return "TRENDING_DOWN"
+    return "TRANSITIONAL"
+
+
+def compute_indicators(k1m, k15m, k5m=None, k1h=None):
+    """Compute validated indicators plus optional 5m/1h context and 15m regime data."""
+    if not isinstance(k1m, (list, tuple)) or not isinstance(k15m, (list, tuple)):
+        raise ValueError("Kline data must be a sequence of candles")
+    if len(k1m) < 21 or len(k15m) < 20:
+        raise ValueError("At least 21 one-minute and 20 fifteen-minute candles are required")
+    if not _valid_ohlcv_rows(k1m) or not _valid_ohlcv_rows(k15m):
+        raise ValueError("Kline OHLCV data must be finite, positive, and internally consistent")
+
+    try:
+        c1m = [float(k[4]) for k in k1m]
+        v1m = [float(k[5]) for k in k1m]
+        c15m = [float(k[4]) for k in k15m]
+    except (IndexError, TypeError, ValueError, OverflowError) as exc:
+        raise ValueError("Kline data contains invalid OHLCV values") from exc
 
     price = c1m[-1]
     rsi = calculate_rsi(c1m)
@@ -520,6 +707,9 @@ def compute_indicators(k1m, k15m):
     lookback = min(5, len(c1m))
     base = c1m[-lookback]
     momentum_pct = ((c1m[-1] - base) / base) * 100.0 if base > 0 else 0.0
+    adx_15m, atr_pct_15m = _calculate_adx_atr(k15m)
+    trend_5m = _timeframe_trend(k5m)
+    trend_1h = _timeframe_trend(k1h)
 
     return {
         "price": price,
@@ -530,6 +720,13 @@ def compute_indicators(k1m, k15m):
         "prev_ema20": prev_ema20,
         "ema20_15m": ema20_15m,
         "trend": trend,
+        "trend_5m": trend_5m,
+        "trend_15m": trend,
+        "trend_1h": trend_1h,
+        "mtf_alignment": _mtf_alignment(trend_5m, trend, trend_1h),
+        "adx_15m": adx_15m,
+        "atr_pct_15m": atr_pct_15m,
+        "market_regime": _market_regime(adx_15m, trend, trend_1h),
         "vol_ratio": vol_ratio,
         "momentum_pct": momentum_pct,
         "last_5_closes": [round(x, 2) for x in c1m[-5:]],
@@ -616,8 +813,12 @@ Data:
 - Price: {ind['price']} | 15m Trend: {ind['trend']} (EMA20: {ind['ema20_15m']:.2f})
 - 1m RSI: {ind['rsi']:.2f} | EMA10: {ind['ema10']:.2f} | EMA20: {ind['ema20']:.2f}
 - Vol Ratio: {ind['vol_ratio']:.2f}x | 5-bar Momentum: {ind['momentum_pct']:+.2f}% | Last 5 closes: {ind['last_5_closes']}
+- Multi-timeframe trend: 5m={ind.get('trend_5m', 'UNKNOWN')}, 15m={ind['trend']}, 1h={ind.get('trend_1h', 'UNKNOWN')}
+- MTF alignment: {ind.get('mtf_alignment', 'INCOMPLETE')}
+- Market regime: {ind.get('market_regime', 'UNKNOWN')} | 15m ADX: {ind.get('adx_15m') if ind.get('adx_15m') is not None else 'unavailable'} | 15m ATR: {ind.get('atr_pct_15m') if ind.get('atr_pct_15m') is not None else 'unavailable'}%
 - Recent Trades: {hist_str}
 
+Treat indicators as evidence, not certainty. If timeframe alignment is MIXED/INCOMPLETE or regime is UNKNOWN/TRANSITIONAL, be conservative and prefer HOLD unless the setup is independently strong. Do not invent missing timeframe values. Confidence is a bounded decision score, not a calibrated probability.
 Respond ONLY in valid JSON:
 {{"signal": "BUY" | "SELL" | "HOLD", "confidence": 0 to 100, "reason": "short reason"}}
 Only BUY or SELL if confidence >= {AI_CONFIDENCE_THRESHOLD}. Otherwise HOLD."""
@@ -626,19 +827,20 @@ Only BUY or SELL if confidence >= {AI_CONFIDENCE_THRESHOLD}. Otherwise HOLD."""
     decision = ai_brain.parse_json(raw)
     if isinstance(decision, dict):
         sig = str(decision.get("signal", "")).upper().strip()
-        if sig in ("BUY", "SELL", "HOLD"):
-            try:
-                conf = float(decision.get("confidence", 0))
-            except Exception:
-                conf = 0.0
+        try:
+            conf = float(decision.get("confidence", 0))
+        except (TypeError, ValueError, OverflowError):
+            conf = float("nan")
+        if sig in ("BUY", "SELL", "HOLD") and math.isfinite(conf) and 0.0 <= conf <= 100.0:
             reason = str(decision.get("reason", "")).strip() or "AI signal"
             return {
                 "signal": sig,
                 "confidence": conf,
-                "reason": reason,
+                "reason": reason[:240],
                 "source": "AI",
             }
 
+    # Invalid model output must never be treated as a valid high-confidence signal.
     return evaluate_technical_signal(ind)
 
 
@@ -838,6 +1040,8 @@ def force_close_position(symbol=None):
 def _check_entry_signal(symbol, price, now_ts):
     settings = get_settings()
     with _lock:
+        if state.get("entries_paused", False):
+            return
         if symbol in state["positions"] or len(state["positions"]) >= settings["max_open_positions"]:
             return
         last_check = state["last_symbol_check_ts"].get(symbol, 0.0)
@@ -861,22 +1065,34 @@ def _check_entry_signal(symbol, price, now_ts):
             f"-{settings['max_daily_loss_pct']:.2f}%); new entries blocked."
         )
         with _lock:
-            state["running"] = False
-            state["last_decision"] = "PAUSED (daily loss limit)"
+            # Keep the management loop alive so existing paper positions still
+            # receive TP/SL/trailing-stop checks; only block additional entries.
+            state["entries_paused"] = True
+            state["last_decision"] = "NEW ENTRIES PAUSED (daily loss limit)"
             state["last_check_time"] = _now_str()
-        _log_event(message, alert=True)
+        _log_event(message + " Existing positions remain under management.", alert=True)
         return
 
     with _lock:
         state["last_ai_check_ts"] = now_ts
 
-    k1m = get_klines(symbol, "1m", 30)
-    k15m = get_klines(symbol, "15m", 30)
-    if not k1m or not k15m:
-        _log_event(f"Skipped analysis for {symbol}: unable to fetch Binance klines.")
+    now_ms = int(time.time() * 1000)
+    k1m = _closed_klines(get_klines(symbol, "1m", 30), now_ms=now_ms)
+    k5m = _closed_klines(get_klines(symbol, "5m", 30), now_ms=now_ms)
+    k15m = _closed_klines(get_klines(symbol, "15m", 30), now_ms=now_ms)
+    k1h = _closed_klines(get_klines(symbol, "1h", 30), now_ms=now_ms)
+    if len(k1m) < 21 or len(k15m) < 20:
+        _log_event(
+            f"Skipped analysis for {symbol}: insufficient completed candle history "
+            f"(1m={len(k1m)}, 15m={len(k15m)})."
+        )
         return
 
-    ind = compute_indicators(k1m, k15m)
+    try:
+        ind = compute_indicators(k1m, k15m, k5m=k5m, k1h=k1h)
+    except ValueError as exc:
+        _log_event(f"Skipped analysis for {symbol}: invalid market data ({exc}).")
+        return
     ind["price"] = price
     hist = get_recent_trades(5)
     decision = evaluate_signal(symbol, ind, hist)
@@ -984,15 +1200,16 @@ def _trading_loop():
 def start(symbol="BTCUSDT"):
     global _thread
     _ensure_state_loaded()
-    sym = symbol.upper()
-    if not sym.endswith("USDT"):
-        sym += "USDT"
+    sym = _normalize_symbol(symbol, append_quote=True)
+    if not sym:
+        return "Invalid symbol. Use a Binance USDT pair such as BTCUSDT."
     price = get_crypto_price(sym)
     if not price:
         return f"Invalid symbol or network error for '{sym}'."
     with _lock:
         state["symbol"] = sym
         state["running"] = True
+        state["entries_paused"] = False
         state["last_price"] = price
         state["last_ai_check_ts"] = 0.0
         state["last_symbol_check_ts"].clear()
@@ -1026,6 +1243,7 @@ def status(fetch_live=True):
     with _lock:
         sym = state["symbol"]
         run = state["running"]
+        entries_paused = bool(state.get("entries_paused", False))
         bal = state["balance"]
         lp = state["last_price"]
         active_positions = [dict(position) for position in state["positions"].values()]
@@ -1043,6 +1261,8 @@ def status(fetch_live=True):
     settings = get_settings()
     header = f"Mode: {'RUNNING' if run else 'STOPPED'} | Coin: {sym} | Price: ${lp:.2f} | Balance: ${bal:.2f}"
     strat_line = f"Strategy: {strat_mode}"
+    if entries_paused:
+        strat_line += " | New entries paused (daily loss limit)"
     if last_chk:
         strat_line += f" (last check {last_chk}: {last_dec})"
     else:

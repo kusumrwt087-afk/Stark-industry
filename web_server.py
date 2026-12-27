@@ -8,6 +8,8 @@ Run with:
 
 from collections import deque
 from datetime import datetime
+import hmac
+import ipaddress
 import json
 import math
 import os
@@ -18,6 +20,7 @@ import threading
 import time
 
 from flask import Flask, Response, jsonify, render_template, request
+from urllib.parse import urlsplit
 
 from agents import stark_coder, stark_publisher, stark_trader
 from core import ai_brain
@@ -34,6 +37,7 @@ app = Flask(
     static_folder=STATIC_DIR,
     static_url_path="/static",
 )
+app.config["MAX_CONTENT_LENGTH"] = 1 * 1024 * 1024
 
 _chat_lock = threading.Lock()
 _key_test_lock = threading.Lock()
@@ -69,9 +73,10 @@ ROUTE_LABELS = {
 
 def _safe_float(val, default=0.0):
     try:
-        return float(val)
-    except Exception:
+        number = float(val)
+    except (TypeError, ValueError, OverflowError):
         return default
+    return number if math.isfinite(number) else default
 
 
 def _parse_event_line(raw_line):
@@ -291,8 +296,28 @@ def _build_open_position_payload(snap, current_price=None):
 def _get_trader_snapshot():
     stark_trader._ensure_state_loaded()
     with stark_trader._lock:
+        positions = [
+            {
+                "symbol": position["symbol"],
+                "position": position["position"],
+                "entry_price": float(position["entry_price"]),
+                "peak_pnl_pct": float(position["peak_pnl_pct"]),
+                "entry_reason": position["entry_reason"],
+                "entry_strategy": position["strategy"],
+                "opened_at": position["opened_at"],
+                "leverage": int(position["leverage"]),
+                "margin": float(position["margin"]),
+                "last_price": (
+                    float(stark_trader.state["last_price"])
+                    if position["symbol"] == stark_trader.state["symbol"]
+                    else float(position["entry_price"])
+                ),
+            }
+            for position in stark_trader.state["positions"].values()
+        ]
         snap = {
             "running": bool(stark_trader.state["running"]),
+            "entries_paused": bool(stark_trader.state.get("entries_paused", False)),
             "symbol": stark_trader.state["symbol"],
             "balance": float(stark_trader.state["balance"]),
             "position": stark_trader.state["position"],
@@ -301,25 +326,11 @@ def _get_trader_snapshot():
             "entry_reason": stark_trader.state["entry_reason"],
             "entry_strategy": stark_trader.state["entry_strategy"],
             "opened_at": stark_trader.state["opened_at"],
-            "last_price": float(positions[0]["entry_price"]) if "positions" in locals() and positions else 0.0,
+            "last_price": float(stark_trader.state["last_price"]),
             "strategy_mode": stark_trader.state["strategy_mode"],
             "last_decision": stark_trader.state["last_decision"],
             "last_check_time": stark_trader.state["last_check_time"],
-            "positions": [
-                {
-                    "symbol": position["symbol"],
-                    "position": position["position"],
-                    "entry_price": float(position["entry_price"]),
-                    "peak_pnl_pct": float(position["peak_pnl_pct"]),
-                    "entry_reason": position["entry_reason"],
-                    "entry_strategy": position["strategy"],
-                    "opened_at": position["opened_at"],
-                    "leverage": int(position["leverage"]),
-                    "margin": float(position["margin"]),
-                    "last_price": float(stark_trader.state["last_price"]),
-                }
-                for position in stark_trader.state["positions"].values()
-            ],
+            "positions": positions,
         }
         raw_events = list(stark_trader._events)[-30:]
     return snap, raw_events
@@ -362,6 +373,7 @@ def _build_status_payload():
         },
         "trader": {
             "running": snap["running"],
+            "entries_paused": snap["entries_paused"],
             "mode": "RUNNING" if snap["running"] else "PAUSED",
             "symbol": snap["symbol"],
             "last_price": round(snap["last_price"], 6),
@@ -519,6 +531,71 @@ def _add_security_headers(resp):
     return resp
 
 
+@app.before_request
+def _protect_dashboard():
+    """Require Basic auth when configured and reject cross-origin state changes."""
+    if request.method in {"POST", "PUT", "PATCH", "DELETE"}:
+        origin = request.headers.get("Origin")
+        if origin:
+            try:
+                origin_host = urlsplit(origin).netloc.lower()
+            except ValueError:
+                origin_host = ""
+            if not origin_host or origin_host != request.host.lower():
+                return jsonify({"ok": False, "error": "Cross-origin request rejected."}), 403
+
+    username = os.environ.get("DASHBOARD_USERNAME", "")
+    password = os.environ.get("DASHBOARD_PASSWORD", "")
+    if bool(username) != bool(password):
+        return jsonify({
+            "ok": False,
+            "error": "Dashboard authentication is misconfigured; set both DASHBOARD_USERNAME and DASHBOARD_PASSWORD.",
+        }), 503
+    if not username:
+        return None
+
+    auth = request.authorization
+    supplied_user = auth.username if auth and auth.type.lower() == "basic" else ""
+    supplied_password = auth.password if auth and auth.type.lower() == "basic" else ""
+    if not (
+        hmac.compare_digest(supplied_user or "", username)
+        and hmac.compare_digest(supplied_password or "", password)
+    ):
+        response = jsonify({"ok": False, "error": "Authentication required."})
+        response.status_code = 401
+        response.headers["WWW-Authenticate"] = 'Basic realm="Stark Industry Dashboard"'
+        return response
+    return None
+
+
+@app.after_request
+def _add_security_headers(resp):
+    resp.headers["X-Content-Type-Options"] = "nosniff"
+    resp.headers["X-Frame-Options"] = "SAMEORIGIN"
+    resp.headers["Referrer-Policy"] = "same-origin"
+    resp.headers["Cache-Control"] = "no-store" if request.path.startswith("/api/") else "no-cache"
+    return resp
+
+
+def _validate_dashboard_host(host):
+    """Remote binding is disabled unless HTTP Basic credentials are configured."""
+    username = os.environ.get("DASHBOARD_USERNAME", "")
+    password = os.environ.get("DASHBOARD_PASSWORD", "")
+    if bool(username) != bool(password):
+        raise RuntimeError(
+            "Set both DASHBOARD_USERNAME and DASHBOARD_PASSWORD, or unset both."
+        )
+    try:
+        is_loopback = ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        is_loopback = host.lower() == "localhost"
+    if not is_loopback and not (username and password):
+        raise RuntimeError(
+            "Refusing remote dashboard binding without authentication. "
+            "Set DASHBOARD_USERNAME and DASHBOARD_PASSWORD first."
+        )
+
+
 @app.route("/")
 def index():
     return render_template("index.html", version=APP_VERSION)
@@ -588,12 +665,23 @@ def api_trader_indicators():
     symbol = request.args.get("symbol", snap["symbol"]).strip().upper()
     if not symbol:
         symbol = snap["symbol"]
-    symbol = re.sub(r"[^A-Za-z0-9]", "", symbol)
-    if not symbol.endswith("USDT"):
-        symbol += "USDT"
+    symbol = _normalize_market_symbol(symbol)
+    if not re.fullmatch(r"[A-Z0-9]{2,15}USDT", symbol):
+        return jsonify({"ok": False, "error": "A valid USDT trading pair is required."}), 400
 
-    k1m = stark_trader.get_klines(symbol, "1m", 30)
-    k15m = stark_trader.get_klines(symbol, "15m", 30)
+    now_ms = int(time.time() * 1000)
+    k1m = stark_trader._closed_klines(
+        stark_trader.get_klines(symbol, "1m", 30), now_ms=now_ms
+    )
+    k5m = stark_trader._closed_klines(
+        stark_trader.get_klines(symbol, "5m", 30), now_ms=now_ms
+    )
+    k15m = stark_trader._closed_klines(
+        stark_trader.get_klines(symbol, "15m", 30), now_ms=now_ms
+    )
+    k1h = stark_trader._closed_klines(
+        stark_trader.get_klines(symbol, "1h", 30), now_ms=now_ms
+    )
     if not k1m or not k15m:
         return jsonify(
             {
@@ -603,7 +691,10 @@ def api_trader_indicators():
             }
         )
 
-    ind = stark_trader.compute_indicators(k1m, k15m)
+    try:
+        ind = stark_trader.compute_indicators(k1m, k15m, k5m=k5m, k1h=k1h)
+    except ValueError as exc:
+        return jsonify({"ok": False, "symbol": symbol, "error": str(exc)}), 422
     tech_sig = stark_trader.evaluate_technical_signal(ind)
     return jsonify(
         {
@@ -617,6 +708,12 @@ def api_trader_indicators():
                 "ema20": round(ind["ema20"], 6),
                 "ema20_15m": round(ind["ema20_15m"], 6),
                 "trend": ind["trend"],
+                "trend_5m": ind["trend_5m"],
+                "trend_1h": ind["trend_1h"],
+                "mtf_alignment": ind["mtf_alignment"],
+                "market_regime": ind["market_regime"],
+                "adx_15m": ind["adx_15m"],
+                "atr_pct_15m": ind["atr_pct_15m"],
                 "vol_ratio": round(ind["vol_ratio"], 2),
                 "momentum_pct": round(ind["momentum_pct"], 3),
                 "last_5_closes": ind["last_5_closes"],
@@ -627,8 +724,11 @@ def api_trader_indicators():
 
 
 def _normalize_market_symbol(raw_symbol):
-    symbol = re.sub(r"[^A-Za-z0-9]", "", str(raw_symbol or "")).upper()
-    if symbol and not symbol.endswith("USDT"):
+    # Reject punctuation instead of silently stripping it into a different symbol.
+    symbol = str(raw_symbol or "").strip().upper()
+    if not symbol or not re.fullmatch(r"[A-Z0-9]{2,15}(?:USDT)?", symbol):
+        return ""
+    if not symbol.endswith("USDT"):
         symbol += "USDT"
     return symbol
 
@@ -655,13 +755,28 @@ def api_scanner():
             if normalized and normalized not in symbols:
                 symbols.append(normalized)
         results = []
+        now_ms = int(time.time() * 1000)
         for symbol in symbols:
-            k1m = stark_trader.get_klines(symbol, "1m", 30)
-            k15m = stark_trader.get_klines(symbol, "15m", 30)
-            if not k1m or not k15m:
-                results.append({"symbol": symbol, "ok": False, "error": "Market data unavailable."})
+            k1m = stark_trader._closed_klines(
+                stark_trader.get_klines(symbol, "1m", 30), now_ms=now_ms
+            )
+            k15m = stark_trader._closed_klines(
+                stark_trader.get_klines(symbol, "15m", 30), now_ms=now_ms
+            )
+            if len(k1m) < 21 or len(k15m) < 20:
+                results.append({
+                    "symbol": symbol, "ok": False,
+                    "error": "Insufficient completed market data.",
+                })
                 continue
-            indicators = stark_trader.compute_indicators(k1m, k15m)
+            try:
+                indicators = stark_trader.compute_indicators(k1m, k15m)
+            except ValueError:
+                results.append({
+                    "symbol": symbol, "ok": False,
+                    "error": "Market data failed validation.",
+                })
+                continue
             signal = stark_trader.evaluate_technical_signal(indicators)
             live_price = stark_trader.get_cached_crypto_price(symbol) or indicators["price"]
             results.append({
@@ -851,11 +966,18 @@ def api_settings_post():
 
 @app.route("/api/trader/start", methods=["POST"])
 def api_trader_start():
-    body = request.get_json(silent=True) or {}
-    raw_symbol = str(body.get("symbol", "BTCUSDT")).strip()
-    cleaned = re.sub(r"[^A-Za-z0-9]", "", raw_symbol).upper() or "BTCUSDT"
-    if not cleaned.endswith("USDT"):
-        cleaned += "USDT"
+    body = request.get_json(silent=True)
+    if body is None:
+        body = {}
+    if not isinstance(body, dict):
+        return jsonify({"ok": False, "error": "A JSON object is required."}), 400
+    raw_symbol = body.get("symbol", "BTCUSDT")
+    cleaned = _normalize_market_symbol(raw_symbol)
+    if not re.fullmatch(r"[A-Z0-9]{2,15}USDT", cleaned):
+        return jsonify({
+            "ok": False,
+            "error": "A valid Binance USDT pair is required.",
+        }), 400
 
     msg = stark_trader.start(cleaned)
     blocked = msg.startswith("Cannot switch")
@@ -883,8 +1005,15 @@ def api_trader_stop():
 
 @app.route("/api/trader/force-close", methods=["POST"])
 def api_trader_force_close():
-    body = request.get_json(silent=True) or {}
-    symbol = str(body.get("symbol", "")).strip().upper() or None
+    body = request.get_json(silent=True)
+    if body is None:
+        body = {}
+    if not isinstance(body, dict):
+        return jsonify({"ok": False, "error": "A JSON object is required."}), 400
+    raw_symbol = body.get("symbol", "")
+    if raw_symbol and not isinstance(raw_symbol, str):
+        return jsonify({"ok": False, "error": "symbol must be a string."}), 400
+    symbol = raw_symbol.strip().upper() or None
     result, status_code = stark_trader.force_close_position(symbol)
     return jsonify(result), status_code
 
@@ -895,6 +1024,7 @@ def api_trader_reset():
     stark_trader.init_db()
     with stark_trader._lock:
         stark_trader.state["running"] = False
+        stark_trader.state["entries_paused"] = False
         stark_trader.state["balance"] = float(stark_trader.INITIAL_BALANCE)
         stark_trader.state["positions"] = {}
         stark_trader._sync_legacy_position_state_locked()
@@ -940,8 +1070,13 @@ def api_chat_history():
 
 @app.route("/api/chat", methods=["POST"])
 def api_chat():
-    body = request.get_json(silent=True) or {}
-    text = str(body.get("message", "")).strip()
+    body = request.get_json(silent=True)
+    if not isinstance(body, dict):
+        return jsonify({"ok": False, "error": "A JSON object is required."}), 400
+    raw_message = body.get("message", "")
+    if not isinstance(raw_message, str):
+        return jsonify({"ok": False, "error": "message must be a string."}), 400
+    text = raw_message.strip()
     if not text:
         return jsonify({"ok": False, "error": "Message cannot be empty."}), 400
     if len(text) > 8000:
@@ -1018,7 +1153,8 @@ def api_keys_test():
 def main():
     stark_trader.init_db()
     stark_trader._ensure_state_loaded()
-    host = os.environ.get("HOST", "0.0.0.0")
+    host = os.environ.get("HOST", "127.0.0.1")
+    _validate_dashboard_host(host)
     port = int(os.environ.get("PORT", "5000"))
     print("==========================================")
     print(f"  ⚡ STARK INDUSTRY v{APP_VERSION} WEB DASHBOARD")

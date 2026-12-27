@@ -1,3 +1,4 @@
+import base64
 import json
 import sqlite3
 from datetime import datetime
@@ -15,6 +16,7 @@ def isolated_database(tmp_path, monkeypatch):
     monkeypatch.setattr(web_server, "_market_cache", {})
     for key, value in {
         "running": False,
+        "entries_paused": False,
         "symbol": "BTCUSDT",
         "balance": stark_trader.INITIAL_BALANCE,
         "position": None,
@@ -305,3 +307,205 @@ def test_trading_tick_opens_multiple_distinct_symbol_positions(monkeypatch):
     assert set(positions) == {"BTCUSDT", "ETHUSDT", "SOLUSDT", "DOGEUSDT"}
     assert {item["leverage"] for item in positions.values()} == {10}
     assert sum(item["margin"] for item in positions.values()) == pytest.approx(1000)
+
+
+
+def test_daily_loss_pauses_new_entries_but_keeps_open_position_management(monkeypatch):
+    stark_trader._save_open_position(
+        "BTCUSDT", "LONG", 100.0, 0.0, "existing position",
+        "2026-12-27 08:00:00", "AI", 5, 250.0,
+    )
+    stark_trader.init_db()
+    conn = sqlite3.connect(stark_trader.DB_NAME)
+    try:
+        conn.execute(
+            "INSERT INTO trades (timestamp, symbol, action, price, result, profit, reason, "
+            "entry_price, entry_timestamp, leverage, margin, pnl_usd) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (datetime.now().strftime("%Y-%m-%d %H:%M:%S"), "ETHUSDT",
+             "CLOSE_LONG", 90.0, "LOSS", -4.0, "daily loss test",
+             100.0, "2026-12-27 07:00:00", 5, 250.0, -40.0),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    managed = []
+    monkeypatch.setattr(stark_trader, "get_crypto_price", lambda symbol: 100.0)
+    monkeypatch.setattr(
+        stark_trader, "_manage_open_position",
+        lambda symbol, price: managed.append((symbol, price)),
+    )
+    monkeypatch.setattr(
+        stark_trader, "evaluate_signal",
+        lambda *args: pytest.fail("No new signal should be evaluated after daily loss limit"),
+    )
+    stark_trader.state["running"] = True
+    stark_trader.state["symbol"] = "BTCUSDT"
+
+    assert stark_trader._run_tick(now_ts=10_000)
+    assert managed == [("BTCUSDT", 100.0)]
+    assert stark_trader.state["running"] is True
+    assert stark_trader.state["entries_paused"] is True
+    assert "NEW ENTRIES PAUSED" in stark_trader.state["last_decision"]
+
+
+def test_dashboard_snapshot_uses_each_positions_own_price_context():
+    stark_trader.state["symbol"] = "BTCUSDT"
+    stark_trader.state["last_price"] = 101.0
+    stark_trader._save_open_position(
+        "BTCUSDT", "LONG", 100.0, 0.0, "btc",
+        "2026-12-27 08:00:00", "AI", 5, 250.0,
+    )
+    stark_trader._save_open_position(
+        "ETHUSDT", "SHORT", 200.0, 0.0, "eth",
+        "2026-12-27 08:01:00", "AI", 5, 250.0,
+    )
+
+    snap, _ = web_server._get_trader_snapshot()
+    by_symbol = {item["symbol"]: item for item in snap["positions"]}
+    assert by_symbol["BTCUSDT"]["last_price"] == 101.0
+    assert by_symbol["ETHUSDT"]["last_price"] == 200.0
+
+
+
+def test_dashboard_requires_basic_auth_when_credentials_are_configured(monkeypatch):
+    monkeypatch.setenv("DASHBOARD_USERNAME", "stark-test")
+    monkeypatch.setenv("DASHBOARD_PASSWORD", "test-secret")
+    client = web_server.app.test_client()
+
+    denied = client.get("/api/status")
+    assert denied.status_code == 401
+    assert denied.headers["WWW-Authenticate"].startswith("Basic")
+
+    token = base64.b64encode(b"stark-test:test-secret").decode("ascii")
+    allowed = client.get("/api/status", headers={"Authorization": f"Basic {token}"})
+    assert allowed.status_code == 200
+
+
+def test_dashboard_rejects_cross_origin_state_changes(monkeypatch):
+    monkeypatch.setenv("DASHBOARD_USERNAME", "stark-test")
+    monkeypatch.setenv("DASHBOARD_PASSWORD", "test-secret")
+    token = base64.b64encode(b"stark-test:test-secret").decode("ascii")
+    response = web_server.app.test_client().post(
+        "/api/trader/stop",
+        headers={
+            "Authorization": f"Basic {token}",
+            "Origin": "https://attacker.example",
+        },
+    )
+    assert response.status_code == 403
+    assert response.get_json()["error"] == "Cross-origin request rejected."
+
+
+def test_remote_dashboard_binding_requires_authentication(monkeypatch):
+    monkeypatch.delenv("DASHBOARD_USERNAME", raising=False)
+    monkeypatch.delenv("DASHBOARD_PASSWORD", raising=False)
+    with pytest.raises(RuntimeError, match="without authentication"):
+        web_server._validate_dashboard_host("0.0.0.0")
+
+    monkeypatch.setenv("DASHBOARD_USERNAME", "stark-test")
+    monkeypatch.setenv("DASHBOARD_PASSWORD", "test-secret")
+    web_server._validate_dashboard_host("0.0.0.0")
+
+
+def test_dashboard_rejects_oversized_request_bodies():
+    response = web_server.app.test_client().post(
+        "/api/chat",
+        data="x" * (1024 * 1024 + 1),
+        content_type="application/json",
+    )
+    assert response.status_code == 413
+
+
+def test_dashboard_security_headers_and_non_finite_query_numbers():
+    response = web_server.app.test_client().get("/api/status")
+    assert response.headers["X-Content-Type-Options"] == "nosniff"
+    assert response.headers["X-Frame-Options"] == "SAMEORIGIN"
+    assert response.headers["Referrer-Policy"] == "same-origin"
+    assert web_server._safe_float("NaN", 12.0) == 12.0
+    assert web_server._safe_float("Infinity", 12.0) == 12.0
+
+
+def test_dashboard_rejects_malformed_start_symbol_without_network(monkeypatch):
+    monkeypatch.setattr(
+        stark_trader, "get_crypto_price",
+        lambda symbol: pytest.fail("network must not be called for malformed symbols"),
+    )
+    response = web_server.app.test_client().post(
+        "/api/trader/start", json={"symbol": "BTC/USDT"}
+    )
+    assert response.status_code == 400
+    assert not response.get_json()["ok"]
+
+
+
+def test_scanner_uses_only_closed_candles(monkeypatch):
+    rows = _klines(30)
+    rows[-1].append(int(datetime.now().timestamp() * 1000) + 60_000)
+    seen = []
+    original = stark_trader.compute_indicators
+
+    def capture(one_minute, fifteen_minute, **kwargs):
+        seen.append((len(one_minute), len(fifteen_minute)))
+        return original(one_minute, fifteen_minute, **kwargs)
+
+    monkeypatch.setattr(stark_trader, "get_klines", lambda *args: rows)
+    monkeypatch.setattr(stark_trader, "get_cached_crypto_price", lambda symbol: 100.0)
+    monkeypatch.setattr(stark_trader, "compute_indicators", capture)
+    monkeypatch.setattr(
+        stark_trader, "evaluate_technical_signal",
+        lambda indicators: {"signal": "HOLD", "confidence": 50, "reason": "test"},
+    )
+
+    response = web_server.app.test_client().get("/api/scanner")
+    assert response.status_code == 200
+    assert seen
+    assert all(lengths == (29, 29) for lengths in seen)
+
+
+def test_trader_reset_clears_daily_entry_pause():
+    stark_trader.state["entries_paused"] = True
+    stark_trader.state["running"] = True
+    response = web_server.app.test_client().post("/api/trader/reset")
+
+    assert response.status_code == 200
+    assert stark_trader.state["entries_paused"] is False
+    assert stark_trader.state["running"] is False
+    assert stark_trader.state["balance"] == stark_trader.INITIAL_BALANCE
+    assert stark_trader.state["positions"] == {}
+
+
+
+@pytest.mark.parametrize(
+    "path,payload",
+    [
+        ("/api/trader/start", ["BTCUSDT"]),
+        ("/api/trader/start", {"symbol": 123}),
+        ("/api/trader/force-close", ["BTCUSDT"]),
+        ("/api/trader/force-close", {"symbol": 123}),
+        ("/api/chat", ["hello"]),
+        ("/api/chat", {"message": {"nested": "value"}}),
+    ],
+)
+def test_state_changing_endpoints_reject_wrong_json_types(path, payload):
+    response = web_server.app.test_client().post(path, json=payload)
+    assert response.status_code == 400
+
+
+
+def test_indicator_api_exposes_multi_timeframe_regime_context(monkeypatch):
+    monkeypatch.setattr(stark_trader, "get_klines", lambda *args: _klines(30))
+    monkeypatch.setattr(
+        stark_trader, "evaluate_technical_signal",
+        lambda indicators: {"signal": "HOLD", "confidence": 50, "reason": "test"},
+    )
+
+    response = web_server.app.test_client().get("/api/trader/indicators?symbol=BTCUSDT")
+    payload = response.get_json()
+
+    assert response.status_code == 200
+    assert payload["indicators"]["trend_5m"] == "BULLISH"
+    assert payload["indicators"]["trend_1h"] == "BULLISH"
+    assert payload["indicators"]["mtf_alignment"] == "BULLISH"
+    assert payload["indicators"]["market_regime"] == "TRENDING_UP"

@@ -1,5 +1,6 @@
 import json
 import os
+import re
 import threading
 import time
 import urllib.error
@@ -84,11 +85,24 @@ OPENROUTER_MODELS = _parse_model_list("OPENROUTER_MODELS", DEFAULT_OPENROUTER_MO
 
 
 def _mask_key(key):
-    if not key:
-        return ""
-    if len(key) <= 8:
-        return "*" * len(key)
-    return f"{key[:4]}...{key[-4:]}"
+    """Never reveal key fragments in logs, API responses, or the dashboard."""
+    return "********" if key else ""
+
+
+def _redact_secret_text(value):
+    """Remove any configured secret value from provider diagnostics."""
+    message = str(value or "")
+    secrets = set(GEMINI_KEYS + OPENROUTER_KEYS)
+    for secret in sorted((item for item in secrets if item), key=len, reverse=True):
+        message = message.replace(secret, "[REDACTED]")
+    # Also remove generic bearer-token values if a provider echoes request details.
+    message = re.sub(r"(?i)bearer\s+\S+", "Bearer [REDACTED]", message)
+    message = re.sub(
+        r"(?i)(authorization\s*:\s*)[^,;]+",
+        r"\1[REDACTED]",
+        message,
+    )
+    return " ".join(message.split())[:220]
 
 
 def _parse_retry_after(headers):
@@ -163,14 +177,14 @@ def _classify_error(exc):
         return {
             "code": code,
             "kind": kind,
-            "message": " ".join(message.split())[:220],
+            "message": _redact_secret_text(message),
             "retry_after": retry_after,
         }
 
     return {
         "code": None,
         "kind": "network_error",
-        "message": " ".join(str(exc).split())[:220] or type(exc).__name__,
+        "message": _redact_secret_text(exc) or type(exc).__name__,
         "retry_after": None,
     }
 
