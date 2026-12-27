@@ -58,15 +58,15 @@ def main():
             raise ValueError("output path must not overwrite the input CSV.")
         result = run_backtest(
             candles,
-        symbol=args.symbol,
-        initial_balance=args.initial_balance,
-        leverage=args.leverage,
-        max_open_positions=args.max_open_positions,
-        fee_rate=args.fee_rate,
-        slippage_bps=args.slippage_bps,
-        take_profit_pct=args.take_profit_pct,
-        stop_loss_pct=args.stop_loss_pct,
-        trailing_activation_pct=args.trailing_activation_pct,
+            symbol=args.symbol,
+            initial_balance=args.initial_balance,
+            leverage=args.leverage,
+            max_open_positions=args.max_open_positions,
+            fee_rate=args.fee_rate,
+            slippage_bps=args.slippage_bps,
+            take_profit_pct=args.take_profit_pct,
+            stop_loss_pct=args.stop_loss_pct,
+            trailing_activation_pct=args.trailing_activation_pct,
             as_of_ms=args.as_of_ms,
         )
     except (OSError, ValueError, csv.Error) as exc:
