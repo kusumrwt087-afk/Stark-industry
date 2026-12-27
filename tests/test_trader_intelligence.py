@@ -1,0 +1,63 @@
+import json
+
+import pytest
+
+from agents import stark_trader
+
+
+def _rows(count, close_time=True):
+    rows = []
+    base = 1_700_000_000_000
+    for i in range(count):
+        price = 100.0 + i * 0.1
+        row = [base + i * 60_000, str(price), str(price + 0.2),
+               str(price - 0.2), str(price), "10"]
+        if close_time:
+            row.append(base + i * 60_000 + 59_999)
+        rows.append(row)
+    return rows
+
+
+def test_closed_klines_excludes_current_candle():
+    rows = _rows(3)
+    now_ms = rows[2][6]
+    assert len(stark_trader._closed_klines(rows, now_ms=now_ms)) == 2
+
+
+def test_closed_klines_keeps_legacy_rows_without_close_time():
+    rows = _rows(3, close_time=False)
+    assert stark_trader._closed_klines(rows, now_ms=10) == rows
+
+
+def test_compute_indicators_requires_sufficient_history():
+    with pytest.raises(ValueError, match="At least 21"):
+        stark_trader.compute_indicators(_rows(20), _rows(20))
+
+
+def test_compute_indicators_rejects_non_finite_market_values():
+    one_minute = _rows(21)
+    one_minute[-1][4] = "nan"
+    with pytest.raises(ValueError, match="finite"):
+        stark_trader.compute_indicators(one_minute, _rows(20))
+
+
+@pytest.mark.parametrize("confidence", ["NaN", "Infinity", "-Infinity", "-1", "101"])
+def test_invalid_ai_confidence_falls_back_to_technical_signal(monkeypatch, confidence):
+    monkeypatch.setattr(stark_trader.ai_brain, "ask", lambda *args, **kwargs:
+                        json.dumps({"signal": "BUY", "confidence": confidence, "reason": "bad"}))
+    monkeypatch.setattr(stark_trader, "evaluate_technical_signal", lambda ind: {
+        "signal": "HOLD", "confidence": 50, "reason": "safe fallback",
+        "source": "TECH_FALLBACK",
+    })
+    result = stark_trader.evaluate_signal("BTCUSDT", {}, [])
+    assert result["signal"] == "HOLD"
+    assert result["source"] == "TECH_FALLBACK"
+
+
+def test_valid_ai_confidence_is_preserved(monkeypatch):
+    monkeypatch.setattr(stark_trader.ai_brain, "ask", lambda *args, **kwargs:
+                        json.dumps({"signal": "BUY", "confidence": 82, "reason": "valid"}))
+    result = stark_trader.evaluate_signal("BTCUSDT", {}, [])
+    assert result["signal"] == "BUY"
+    assert result["confidence"] == 82
+    assert result["source"] == "AI"
