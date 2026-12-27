@@ -296,7 +296,7 @@ def run_backtest(
             next_15m_index += 1
 
         if position is not None:
-            position["last_time"] = bar["open_time"]
+            position["last_time"] = current_close_time
             side = position["side"]
             if side == "LONG":
                 favorable = _pnl_pct(side, position["entry_price"], bar["high"])
@@ -383,7 +383,11 @@ def run_backtest(
 
     if position is not None:
         last_bar = bars[-1]
-        position["last_time"] = last_bar["open_time"]
+        position["last_time"] = (
+            last_bar["close_time"]
+            if last_bar["close_time"] is not None
+            else last_bar["open_time"] + MINUTE_MS - 1
+        )
         trade, balance = _close_trade(
             position, last_bar["close"], "END_OF_DATA", balance, fee_rate, slippage_bps
         )
