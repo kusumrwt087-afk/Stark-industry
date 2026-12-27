@@ -35,6 +35,7 @@ DEFAULT_SETTINGS = {
 
 state = {
     "running": False,
+    "entries_paused": False,
     "symbol": "BTCUSDT",
     "balance": INITIAL_BALANCE,
     "position": None,
@@ -990,6 +991,8 @@ def force_close_position(symbol=None):
 def _check_entry_signal(symbol, price, now_ts):
     settings = get_settings()
     with _lock:
+        if state.get("entries_paused", False):
+            return
         if symbol in state["positions"] or len(state["positions"]) >= settings["max_open_positions"]:
             return
         last_check = state["last_symbol_check_ts"].get(symbol, 0.0)
@@ -1013,10 +1016,12 @@ def _check_entry_signal(symbol, price, now_ts):
             f"-{settings['max_daily_loss_pct']:.2f}%); new entries blocked."
         )
         with _lock:
-            state["running"] = False
-            state["last_decision"] = "PAUSED (daily loss limit)"
+            # Keep the management loop alive so existing paper positions still
+            # receive TP/SL/trailing-stop checks; only block additional entries.
+            state["entries_paused"] = True
+            state["last_decision"] = "NEW ENTRIES PAUSED (daily loss limit)"
             state["last_check_time"] = _now_str()
-        _log_event(message, alert=True)
+        _log_event(message + " Existing positions remain under management.", alert=True)
         return
 
     with _lock:
@@ -1155,6 +1160,7 @@ def start(symbol="BTCUSDT"):
     with _lock:
         state["symbol"] = sym
         state["running"] = True
+        state["entries_paused"] = False
         state["last_price"] = price
         state["last_ai_check_ts"] = 0.0
         state["last_symbol_check_ts"].clear()
@@ -1188,6 +1194,7 @@ def status(fetch_live=True):
     with _lock:
         sym = state["symbol"]
         run = state["running"]
+        entries_paused = bool(state.get("entries_paused", False))
         bal = state["balance"]
         lp = state["last_price"]
         active_positions = [dict(position) for position in state["positions"].values()]
@@ -1205,6 +1212,8 @@ def status(fetch_live=True):
     settings = get_settings()
     header = f"Mode: {'RUNNING' if run else 'STOPPED'} | Coin: {sym} | Price: ${lp:.2f} | Balance: ${bal:.2f}"
     strat_line = f"Strategy: {strat_mode}"
+    if entries_paused:
+        strat_line += " | New entries paused (daily loss limit)"
     if last_chk:
         strat_line += f" (last check {last_chk}: {last_dec})"
     else:
