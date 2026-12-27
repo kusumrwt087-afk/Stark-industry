@@ -101,7 +101,7 @@ class StarkOmegaMemory:
 
     def get_recent_lessons(self, limit: int = 10) -> List[Dict[str, Any]]:
         limit = self._validate_limit(limit, "limit")
-        with self._connect() as conn:
+        with self._connection() as conn:
             rows = conn.execute(
                 """
                 SELECT timestamp, context, action_taken, outcome, reward_score, lesson_learned
@@ -124,7 +124,7 @@ class StarkOmegaMemory:
     def get_positive_reflection_rate(self, window: int = 20) -> float:
         """Fraction of positive reflection scores; this is not a strategy win rate."""
         window = self._validate_limit(window, "window")
-        with self._connect() as conn:
+        with self._connection() as conn:
             rows = conn.execute(
                 "SELECT reward_score FROM reflections ORDER BY timestamp DESC, id DESC LIMIT ?",
                 (window,),
