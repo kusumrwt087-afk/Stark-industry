@@ -208,3 +208,14 @@ Backtest results are historical simulations, not predictions or guarantees. They
 - **Persistence:** Closed trades, paper balance, and all **open positions** (including per-trade margin, leverage, entry price, strategy, reason, and peak P&L) are persisted in `stark_memory.db` (ignored by `.gitignore`) and survive restarts. Existing single-position databases are migrated automatically.
 - **Settings & scanner:** Validated risk settings, leverage, position limit, and scanner symbol preferences are persisted in SQLite; changes are applied by the running trader without restarting it.
 - **Clean terminal output:** Background alerts are queued and displayed cleanly before the next prompt (and viewable via `trade log`) so active typing is never interrupted.
+
+
+### Out-of-sample walk-forward evaluation (Research Only)
+
+For a more realistic consistency check, use the walk-forward runner to replay non-overlapping test windows. Earlier candles are indicator warm-up only; signals begin inside each test window, entries use the next candle open, and each fold starts with independent virtual capital.
+
+```bash
+python3 scripts/walk_forward.py candles.csv --warmup-bars 300 --test-bars 1440 --output walk-forward.json
+```
+
+The report includes per-fold results plus aggregate trade statistics, worst/best fold return, maximum fold drawdown, and fees. Fold returns are independent simulations, not a compounded portfolio curve. This evaluator does not optimize parameters, call AI providers, connect accounts, or place orders. It is a research diagnostic—not a profitability guarantee.
