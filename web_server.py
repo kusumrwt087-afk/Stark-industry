@@ -291,8 +291,28 @@ def _build_open_position_payload(snap, current_price=None):
 def _get_trader_snapshot():
     stark_trader._ensure_state_loaded()
     with stark_trader._lock:
+        positions = [
+            {
+                "symbol": position["symbol"],
+                "position": position["position"],
+                "entry_price": float(position["entry_price"]),
+                "peak_pnl_pct": float(position["peak_pnl_pct"]),
+                "entry_reason": position["entry_reason"],
+                "entry_strategy": position["strategy"],
+                "opened_at": position["opened_at"],
+                "leverage": int(position["leverage"]),
+                "margin": float(position["margin"]),
+                "last_price": (
+                    float(stark_trader.state["last_price"])
+                    if position["symbol"] == stark_trader.state["symbol"]
+                    else float(position["entry_price"])
+                ),
+            }
+            for position in stark_trader.state["positions"].values()
+        ]
         snap = {
             "running": bool(stark_trader.state["running"]),
+            "entries_paused": bool(stark_trader.state.get("entries_paused", False)),
             "symbol": stark_trader.state["symbol"],
             "balance": float(stark_trader.state["balance"]),
             "position": stark_trader.state["position"],
@@ -301,25 +321,11 @@ def _get_trader_snapshot():
             "entry_reason": stark_trader.state["entry_reason"],
             "entry_strategy": stark_trader.state["entry_strategy"],
             "opened_at": stark_trader.state["opened_at"],
-            "last_price": float(positions[0]["entry_price"]) if "positions" in locals() and positions else 0.0,
+            "last_price": float(stark_trader.state["last_price"]),
             "strategy_mode": stark_trader.state["strategy_mode"],
             "last_decision": stark_trader.state["last_decision"],
             "last_check_time": stark_trader.state["last_check_time"],
-            "positions": [
-                {
-                    "symbol": position["symbol"],
-                    "position": position["position"],
-                    "entry_price": float(position["entry_price"]),
-                    "peak_pnl_pct": float(position["peak_pnl_pct"]),
-                    "entry_reason": position["entry_reason"],
-                    "entry_strategy": position["strategy"],
-                    "opened_at": position["opened_at"],
-                    "leverage": int(position["leverage"]),
-                    "margin": float(position["margin"]),
-                    "last_price": float(stark_trader.state["last_price"]),
-                }
-                for position in stark_trader.state["positions"].values()
-            ],
+            "positions": positions,
         }
         raw_events = list(stark_trader._events)[-30:]
     return snap, raw_events
@@ -362,6 +368,7 @@ def _build_status_payload():
         },
         "trader": {
             "running": snap["running"],
+            "entries_paused": snap["entries_paused"],
             "mode": "RUNNING" if snap["running"] else "PAUSED",
             "symbol": snap["symbol"],
             "last_price": round(snap["last_price"], 6),
