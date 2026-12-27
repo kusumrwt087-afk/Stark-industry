@@ -161,6 +161,33 @@ The open-position monitor includes a confirmed **Force Close** control for each 
 
 ---
 
+## Historical Backtesting (Research Only)
+
+Stark Trader includes a deterministic historical backtester for its **technical fallback** strategy. It does not call the AI provider, require API keys, connect to a trading account, or place orders.
+
+Prepare a CSV containing **closed 1-minute candles** with these column names:
+
+```csv
+open_time,open,high,low,close,volume,close_time
+1700000000000,....,....,....,....,....,1700000059999
+```
+
+Timestamps must be Unix milliseconds in UTC. `close_time` is optional, but recommended so an explicit `--as-of-ms` cutoff can exclude candles that were not yet closed.
+
+Run:
+
+```bash
+python3 scripts/backtest.py candles.csv --symbol BTCUSDT --output backtest-result.json
+```
+
+The runner prints a summary and optionally writes the complete trade list/equity curve to the JSON output. Defaults mirror the trader's current paper settings where applicable: virtual starting balance $1,000, 5x leverage, four allocation slots, 0.6% take-profit, 0.3% stop-loss, 0.4% trailing activation, plus configurable fees and adverse slippage. Fees default to 0.04% per side and slippage to 2 basis points per side; change these to match the assumptions you want to test.
+
+The engine uses a signal from a completed candle and enters at the **next candle open**. If a candle could have crossed both stop-loss and take-profit, it assumes the stop-loss happened first. It reports win rate, net P&L after estimated costs, profit factor, maximum drawdown, and fees. At least 300 one-minute candles are used as warm-up for the 15-minute trend context.
+
+Backtest results are historical simulations, not predictions or guarantees. They can be distorted by data quality, missing candles, liquidity, spread, and execution assumptions. Review out-of-sample periods and keep all testing virtual; this feature is not connected to real-money trading.
+
+---
+
 ## About Stark Trader
 
 > **Disclaimer:** Stark Trader is a **paper-trading simulator** only. It starts with a virtual balance of `$1,000.00`, fetches public Binance market data (no exchange API keys needed), and does **not** execute real orders.
