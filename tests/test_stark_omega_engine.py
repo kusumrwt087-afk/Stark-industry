@@ -61,28 +61,36 @@ def test_virtual_risk_budget_is_capped_and_finite(tmp_path):
 
 
 def test_omega_memory_closes_every_sqlite_connection(tmp_path, monkeypatch):
+    memory = StarkOmegaMemory(str(tmp_path / "omega.db"))
     real_connect = sqlite3.connect
     opened = []
 
-    class TrackingConnection(sqlite3.Connection):
-        def __init__(self, *args, **kwargs):
-            super().__init__(*args, **kwargs)
+    class TrackingConnection:
+        def __init__(self, connection):
+            self.connection = connection
             self.was_closed = False
+
+        def execute(self, *args, **kwargs):
+            return self.connection.execute(*args, **kwargs)
+
+        def commit(self):
+            return self.connection.commit()
+
+        def rollback(self):
+            return self.connection.rollback()
 
         def close(self):
             self.was_closed = True
-            return super().close()
+            return self.connection.close()
 
-    def tracked_connect(*args, **kwargs):
-        kwargs["factory"] = TrackingConnection
-        connection = real_connect(*args, **kwargs)
+    def tracked_connect():
+        connection = TrackingConnection(real_connect(memory.db_path, timeout=10))
         opened.append(connection)
         return connection
 
-    monkeypatch.setattr(sqlite3, "connect", tracked_connect)
-    memory = StarkOmegaMemory(str(tmp_path / "omega.db"))
+    monkeypatch.setattr(memory, "_connect", tracked_connect)
     memory.store_reflection("context", "action", "outcome", 1.0, "lesson")
     memory.get_recent_lessons()
 
-    assert opened
+    assert len(opened) == 2
     assert all(connection.was_closed for connection in opened)
