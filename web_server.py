@@ -954,7 +954,11 @@ def api_settings_post():
 
 @app.route("/api/trader/start", methods=["POST"])
 def api_trader_start():
-    body = request.get_json(silent=True) or {}
+    body = request.get_json(silent=True)
+    if body is None:
+        body = {}
+    if not isinstance(body, dict):
+        return jsonify({"ok": False, "error": "A JSON object is required."}), 400
     raw_symbol = body.get("symbol", "BTCUSDT")
     cleaned = _normalize_market_symbol(raw_symbol)
     if not re.fullmatch(r"[A-Z0-9]{2,15}USDT", cleaned):
@@ -989,8 +993,15 @@ def api_trader_stop():
 
 @app.route("/api/trader/force-close", methods=["POST"])
 def api_trader_force_close():
-    body = request.get_json(silent=True) or {}
-    symbol = str(body.get("symbol", "")).strip().upper() or None
+    body = request.get_json(silent=True)
+    if body is None:
+        body = {}
+    if not isinstance(body, dict):
+        return jsonify({"ok": False, "error": "A JSON object is required."}), 400
+    raw_symbol = body.get("symbol", "")
+    if raw_symbol and not isinstance(raw_symbol, str):
+        return jsonify({"ok": False, "error": "symbol must be a string."}), 400
+    symbol = raw_symbol.strip().upper() or None
     result, status_code = stark_trader.force_close_position(symbol)
     return jsonify(result), status_code
 
@@ -1047,8 +1058,13 @@ def api_chat_history():
 
 @app.route("/api/chat", methods=["POST"])
 def api_chat():
-    body = request.get_json(silent=True) or {}
-    text = str(body.get("message", "")).strip()
+    body = request.get_json(silent=True)
+    if not isinstance(body, dict):
+        return jsonify({"ok": False, "error": "A JSON object is required."}), 400
+    raw_message = body.get("message", "")
+    if not isinstance(raw_message, str):
+        return jsonify({"ok": False, "error": "message must be a string."}), 400
+    text = raw_message.strip()
     if not text:
         return jsonify({"ok": False, "error": "Message cannot be empty."}), 400
     if len(text) > 8000:
