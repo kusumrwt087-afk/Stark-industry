@@ -79,8 +79,12 @@ def test_backtest_accounts_for_entry_and_exit_fees():
 
 
 def test_as_of_cutoff_excludes_unclosed_candles():
-    rows = [candle(0, 100, 100, 100, 100), candle(1, 100, 100, 100, 100)]
-    cutoff = rows[1]["close_time"]
+    rows = [
+        candle(0, 100, 100, 100, 100),
+        candle(1, 100, 100, 100, 100),
+        candle(2, 100, 100, 100, 100),
+    ]
+    cutoff = rows[2]["close_time"]
 
     result = run_backtest(
         rows,
@@ -88,7 +92,7 @@ def test_as_of_cutoff_excludes_unclosed_candles():
         min_history=1,
         signal_provider=lambda *_: {"signal": "HOLD"},
     )
-    assert result["candles_used"] == 1
+    assert result["candles_used"] == 2
 
 
 def test_backtest_rejects_bad_or_out_of_order_candles():
