@@ -435,3 +435,79 @@ def test_indicator_endpoint_rejects_invalid_symbol_without_network(monkeypatch):
     )
     response = web_server.app.test_client().get("/api/trader/indicators?symbol=BTC/USDT")
     assert response.status_code == 400
+
+
+
+def test_snapshot_preserves_primary_last_price_and_per_position_fallback():
+    stark_trader.state["last_price"] = 123.45
+    stark_trader._save_open_position(
+        "ETHUSDT", "LONG", 2500.0, 0.0, "test", "2026-12-27 10:00:00", "AI", 5, 200
+    )
+    stark_trader._loaded_db_path = None
+    snap, _ = web_server._get_trader_snapshot()
+    assert snap["last_price"] == pytest.approx(123.45)
+    assert snap["positions"][0]["last_price"] == pytest.approx(2500.0)
+
+
+def test_bad_query_limits_return_client_errors():
+    client = web_server.app.test_client()
+    assert client.get("/api/trades?limit=nan").status_code == 400
+    assert client.get("/api/trades?limit=1e999").status_code == 400
+    assert client.get("/api/events?limit=Infinity").status_code == 400
+
+
+def test_trader_start_rejects_malformed_json_and_symbols(monkeypatch):
+    monkeypatch.setattr(
+        stark_trader, "get_crypto_price",
+        lambda symbol: pytest.fail("market request must not run for invalid symbol"),
+    )
+    client = web_server.app.test_client()
+    assert client.post("/api/trader/start", json=[]).status_code == 400
+    invalid = client.post("/api/trader/start", json={"symbol": "BTC/USDT?bad"})
+    assert invalid.status_code == 400
+
+
+def test_chat_rejects_non_object_json():
+    response = web_server.app.test_client().post("/api/chat", json=["not", "an", "object"])
+    assert response.status_code == 400
+
+
+def test_rsi_flat_market_is_neutral_and_low_price_closes_keep_precision():
+    assert stark_trader.calculate_rsi([100.0] * 15) == pytest.approx(50.0)
+    one_minute, fifteen_minute = [], []
+    for index in range(30):
+        price = 0.000100 + index * 0.000001
+        one_minute.append([
+            index * 60_000, str(price), str(price), str(price), str(price),
+            "10", index * 60_000 + 59_999,
+        ])
+        fifteen_minute.append([
+            index * 900_000, str(price), str(price), str(price), str(price),
+            "10", index * 900_000 + 899_999,
+        ])
+    indicators = stark_trader.compute_indicators(one_minute, fifteen_minute)
+    assert indicators["last_5_closes"][-1] == pytest.approx(0.000129)
+    assert len(set(indicators["last_5_closes"])) == 5
+
+
+def test_compute_indicators_rejects_insufficient_and_non_finite_candles():
+    with pytest.raises(ValueError, match="21 closed"):
+        stark_trader.compute_indicators([], [])
+    one_minute = [
+        [i * 60_000, "1", "1", "1", "1", "1", i * 60_000 + 59_999]
+        for i in range(21)
+    ]
+    one_minute[-1][4] = "NaN"
+    fifteen_minute = [
+        [i * 900_000, "1", "1", "1", "1", "1", i * 900_000 + 899_999]
+        for i in range(20)
+    ]
+    with pytest.raises(ValueError, match="non-finite"):
+        stark_trader.compute_indicators(one_minute, fifteen_minute)
+
+
+def test_only_closed_binance_klines_are_returned():
+    def row(close_time):
+        return [0, "1", "1", "1", "1", "1", close_time]
+    rows = [row(998), row(999), row(1000), row(1200)]
+    assert stark_trader._filter_closed_klines(rows, now_ms=1000) == rows[:2]
