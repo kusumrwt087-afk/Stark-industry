@@ -690,8 +690,11 @@ def api_trader_indicators():
 
 
 def _normalize_market_symbol(raw_symbol):
-    symbol = re.sub(r"[^A-Za-z0-9]", "", str(raw_symbol or "")).upper()
-    if symbol and not symbol.endswith("USDT"):
+    # Reject punctuation instead of silently stripping it into a different symbol.
+    symbol = str(raw_symbol or "").strip().upper()
+    if not symbol or not re.fullmatch(r"[A-Z0-9]{2,15}(?:USDT)?", symbol):
+        return ""
+    if not symbol.endswith("USDT"):
         symbol += "USDT"
     return symbol
 
