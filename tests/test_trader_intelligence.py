@@ -49,7 +49,7 @@ def test_invalid_ai_confidence_falls_back_to_technical_signal(monkeypatch, confi
         "signal": "HOLD", "confidence": 50, "reason": "safe fallback",
         "source": "TECH_FALLBACK",
     })
-    result = stark_trader.evaluate_signal("BTCUSDT", {}, [])
+    indicators = {"price": 100, "trend": "NEUTRAL", "ema20_15m": 100, "rsi": 50, "ema10": 100, "ema20": 100, "vol_ratio": 1, "momentum_pct": 0, "last_5_closes": [100, 100, 100, 100, 100]}\n    result = stark_trader.evaluate_signal("BTCUSDT", indicators, [])
     assert result["signal"] == "HOLD"
     assert result["source"] == "TECH_FALLBACK"
 
