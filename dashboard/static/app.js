@@ -120,6 +120,7 @@
     if (view === "overview") {
       requestAnimationFrame(() => drawEquityChart());
       if (!state.scannerLoaded) loadScanner();
+      if (!state.indicatorsLoaded) loadIndicators(false);
     } else if (view === "terminal") {
       loadTrades();
       if (!state.indicatorsLoaded) loadIndicators(false);
@@ -132,6 +133,57 @@
     } else if (view === "settings") {
       loadSettings();
     }
+  }
+
+  function renderCommandPulse(data) {
+    const trader = data.trader || {};
+    const ai = data.ai || {};
+    const readyKeys = Number(ai.gemini_ready || 0) + Number(ai.openrouter_ready || 0);
+    const positions = Array.isArray(trader.active_positions) ? trader.active_positions.length : 0;
+    const maxPositions = Math.max(1, Number(trader.max_open_positions || 4));
+    const paused = !!trader.entries_paused;
+
+    $("pulseDecision").textContent = String(trader.last_decision || "WAITING FOR TELEMETRY").slice(0, 90);
+    $("pulseDecisionDetail").textContent = paused
+      ? "Daily loss guard is active: new paper entries are paused while existing positions continue to be managed."
+      : (trader.last_decision ? "Latest decision from the paper-trader analysis loop." : "No completed strategy decision has been reported yet.");
+    $("pulseAiState").textContent = readyKeys ? `ONLINE · ${readyKeys} READY` : "NO READY KEYS";
+    $("pulseAiState").className = readyKeys ? "text-emerald" : "text-amber";
+    $("pulseStrategy").textContent = trader.strategy_mode || "IDLE";
+    $("pulseLastCheck").textContent = trader.last_check_time || "—";
+
+    $("riskSlots").textContent = `${positions} / ${maxPositions}`;
+    $("riskSlotsFill").style.width = `${Math.min(100, (positions / maxPositions) * 100)}%`;
+    $("riskLeverage").textContent = trader.leverage ? `${trader.leverage}x` : "—";
+    $("riskEntryGate").textContent = paused ? "PAUSED" : "OPEN";
+    $("riskEntryGate").className = paused ? "text-amber" : "text-emerald";
+    $("riskBalance").textContent = fmtUsd(trader.balance);
+    const guard = $("riskGuardState");
+    guard.textContent = paused ? "ENTRY PAUSED" : trader.running ? "MONITORING" : "STANDBY";
+    guard.className = paused ? "state-chip chip-warn" : trader.running ? "state-chip chip-running" : "state-chip chip-idle";
+  }
+
+  function renderMarketIntelligence(ind, sig, symbol, updatedAt) {
+    if (!ind) return;
+    const signal = String(sig?.signal || "HOLD").toUpperCase();
+    $("intelSignal").textContent = signal;
+    $("intelSignal").className = `intel-signal ${signal === "BUY" ? "signal-buy" : signal === "SELL" ? "signal-sell" : "signal-hold"}`;
+    $("intelConfidence").textContent = `${Number(sig?.confidence || 0).toFixed(0)}% confidence score`;
+    const setTrend = (id, value) => {
+      const el = $(id);
+      const trend = String(value || "UNAVAILABLE").toUpperCase();
+      el.textContent = trend;
+      el.className = trend === "BULLISH" ? "text-emerald" : trend === "BEARISH" ? "text-rose" : "text-muted";
+    };
+    setTrend("intel5m", ind.trend_5m);
+    setTrend("intel15m", ind.trend);
+    setTrend("intel1h", ind.trend_1h);
+    $("intelAlignment").textContent = String(ind.mtf_alignment || "—").replace(/_/g, " ");
+    $("intelRegime").textContent = String(ind.market_regime || "—").replace(/_/g, " ");
+    $("intelAdx").textContent = Number.isFinite(Number(ind.adx_15m)) ? Number(ind.adx_15m).toFixed(1) : "—";
+    $("intelAtr").textContent = Number.isFinite(Number(ind.atr_pct_15m)) ? `${Number(ind.atr_pct_15m).toFixed(2)}%` : "—";
+    $("intelMeta").textContent = `${symbol || state.selectedCoin} · closed-candle context · ${updatedAt || "updated"}`;
+    $("intelReason").textContent = sig?.reason || "No additional signal explanation was returned.";
   }
 
   /* ================= Connection / Real-Time ================= */
@@ -228,9 +280,12 @@
 
     const previousSymbol = state.selectedCoin;
     state.selectedCoin = t.symbol;
-    if (previousSymbol !== t.symbol && state.view === "terminal") {
-      loadCandles();
-      loadIndicators(false);
+    if (previousSymbol !== t.symbol) {
+      if (state.view === "terminal") loadCandles();
+      if (state.view === "terminal" || state.view === "overview") {
+        state.indicatorsLoaded = false;
+        loadIndicators(false);
+      }
     }
     document.querySelectorAll(".coin-pill").forEach((pill) => {
       pill.classList.toggle("active", pill.dataset.coin === t.symbol);
@@ -278,6 +333,7 @@
 
     // Open Position
     renderOpenPosition(t);
+    renderCommandPulse(data);
 
     // Events Feed
     renderEvents(data.events || []);
@@ -905,8 +961,10 @@
   /* ================= Terminal: Indicators & Trades ================= */
   async function loadIndicators(showToast = true) {
     const btn = $("btnRefreshIndicators");
-    btn.disabled = true;
-    btn.textContent = "Loading…";
+    if (btn) {
+      btn.disabled = true;
+      btn.textContent = "Loading…";
+    }
     try {
       const sym = state.status?.trader?.symbol || state.selectedCoin || "BTCUSDT";
       const { data } = await apiJson(`/api/trader/indicators?symbol=${encodeURIComponent(sym)}`);
@@ -918,6 +976,7 @@
       }
       const ind = data.indicators;
       const sig = data.technical_signal || {};
+      renderMarketIntelligence(ind, sig, data.symbol, data.updated_at);
       $("indSymbol").textContent = data.symbol;
       $("indPrice").textContent = fmtPrice(ind.price);
       $("indTrend").textContent = ind.trend;
@@ -936,8 +995,10 @@
     } catch (err) {
       $("indReason").textContent = `Error: ${err.message}`;
     } finally {
-      btn.disabled = false;
-      btn.textContent = "Refresh Indicators";
+      if (btn) {
+        btn.disabled = false;
+        btn.textContent = "Refresh Indicators";
+      }
     }
   }
 
@@ -993,6 +1054,35 @@
         </tr>`;
       })
       .join("");
+  }
+
+  function exportTradesCsv() {
+    if (!state.trades.length) {
+      toast("No filtered trade rows to export.", "info");
+      return;
+    }
+    const columns = [
+      ["timestamp", "Timestamp"], ["symbol", "Symbol"], ["side", "Side"],
+      ["entry_price", "Entry Price"], ["exit_price", "Exit Price"],
+      ["pnl_pct", "P&L Percent"], ["pnl_usd", "P&L USD"],
+      ["leverage", "Leverage"], ["margin", "Virtual Margin"],
+      ["result", "Result"], ["reason", "Reason"]
+    ];
+    const quote = (value) => `"${String(value ?? "").replace(/"/g, '""')}"`;
+    const rows = [columns.map(([, label]) => quote(label)).join(",")];
+    state.trades.forEach((trade) => {
+      rows.push(columns.map(([key]) => quote(trade[key])).join(","));
+    });
+    const blob = new Blob(["\uFEFF" + rows.join("\r\n")], { type: "text/csv;charset=utf-8" });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = `stark-paper-trades-${new Date().toISOString().slice(0, 10)}.csv`;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    URL.revokeObjectURL(url);
+    toast(`Exported ${state.trades.length} filtered paper trade(s).`, "ok");
   }
 
   /* ================= Safe Markdown Renderer (Chat) ================= */
@@ -1365,6 +1455,11 @@
 
     // Terminal filters & sorting
     $("btnRefreshIndicators").addEventListener("click", () => loadIndicators(true));
+    $("btnRefreshIntel").addEventListener("click", () => {
+      state.indicatorsLoaded = false;
+      loadIndicators(true);
+    });
+    $("btnExportTrades").addEventListener("click", exportTradesCsv);
     ["filterSymbol", "filterSide", "filterResult"].forEach((id) => {
       $(id).addEventListener("input", loadTrades);
       $(id).addEventListener("change", loadTrades);
