@@ -454,7 +454,7 @@ def get_crypto_price(symbol):
 
 def get_klines(symbol, interval="1m", limit=30):
     symbol = str(symbol or "").strip().upper()
-    if not __import__("re").fullmatch(r"[A-Z0-9]{2,15}USDT", symbol):
+    if not re.fullmatch(r"[A-Z0-9]{2,15}USDT", symbol):
         return []
     if interval not in ("1m", "15m") or isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= 1000:
         return []
@@ -999,7 +999,7 @@ def start(symbol="BTCUSDT"):
     sym = str(symbol or "").strip().upper()
     if not sym.endswith("USDT"):
         sym += "USDT"
-    if not __import__("re").fullmatch(r"[A-Z0-9]{2,15}USDT", sym):
+    if not re.fullmatch(r"[A-Z0-9]{2,15}USDT", sym):
         return "Invalid symbol. Use a Binance USDT pair such as BTCUSDT."
     price = get_crypto_price(sym)
     if not price:
