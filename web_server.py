@@ -74,9 +74,10 @@ ROUTE_LABELS = {
 
 def _safe_float(val, default=0.0):
     try:
-        return float(val)
-    except Exception:
+        number = float(val)
+    except (TypeError, ValueError, OverflowError):
         return default
+    return number if math.isfinite(number) else default
 
 
 def _parse_event_line(raw_line):
@@ -650,9 +651,9 @@ def api_trader_indicators():
     symbol = request.args.get("symbol", snap["symbol"]).strip().upper()
     if not symbol:
         symbol = snap["symbol"]
-    symbol = re.sub(r"[^A-Za-z0-9]", "", symbol)
-    if not symbol.endswith("USDT"):
-        symbol += "USDT"
+    symbol = _normalize_market_symbol(symbol)
+    if not re.fullmatch(r"[A-Z0-9]{2,15}USDT", symbol):
+        return jsonify({"ok": False, "error": "A valid USDT trading pair is required."}), 400
 
     k1m = stark_trader.get_klines(symbol, "1m", 30)
     k15m = stark_trader.get_klines(symbol, "15m", 30)
@@ -892,6 +893,8 @@ def api_settings_post():
         if isinstance(value, bool) or not isinstance(value, (int, float)):
             return jsonify({"ok": False, "error": f"{key} must be numeric."}), 400
         numeric = float(value)
+        if not math.isfinite(numeric):
+            return jsonify({"ok": False, "error": f"{key} must be a finite number."}), 400
         if key == "leverage":
             if not numeric.is_integer() or int(numeric) not in (5, 10, 20):
                 return jsonify({"ok": False, "error": "leverage must be 5, 10, or 20."}), 400
