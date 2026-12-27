@@ -1,4 +1,5 @@
 import math
+import sqlite3
 
 import pytest
 
@@ -56,3 +57,32 @@ def test_virtual_risk_budget_is_capped_and_finite(tmp_path):
     amount = engine.calculate_position_size(1000, base_risk_pct=0.05, atr_pct=0.001)
     assert math.isfinite(amount)
     assert 0 <= amount <= 50
+
+
+
+def test_omega_memory_closes_every_sqlite_connection(tmp_path, monkeypatch):
+    real_connect = sqlite3.connect
+    opened = []
+
+    class TrackingConnection(sqlite3.Connection):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            self.was_closed = False
+
+        def close(self):
+            self.was_closed = True
+            return super().close()
+
+    def tracked_connect(*args, **kwargs):
+        kwargs["factory"] = TrackingConnection
+        connection = real_connect(*args, **kwargs)
+        opened.append(connection)
+        return connection
+
+    monkeypatch.setattr(sqlite3, "connect", tracked_connect)
+    memory = StarkOmegaMemory(str(tmp_path / "omega.db"))
+    memory.store_reflection("context", "action", "outcome", 1.0, "lesson")
+    memory.get_recent_lessons()
+
+    assert opened
+    assert all(connection.was_closed for connection in opened)
