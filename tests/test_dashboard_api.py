@@ -437,3 +437,40 @@ def test_dashboard_rejects_malformed_start_symbol_without_network(monkeypatch):
     )
     assert response.status_code == 400
     assert not response.get_json()["ok"]
+
+
+
+def test_scanner_uses_only_closed_candles(monkeypatch):
+    rows = _klines(30)
+    rows[-1].append(int(datetime.now().timestamp() * 1000) + 60_000)
+    seen = []
+    original = stark_trader.compute_indicators
+
+    def capture(one_minute, fifteen_minute, **kwargs):
+        seen.append((len(one_minute), len(fifteen_minute)))
+        return original(one_minute, fifteen_minute, **kwargs)
+
+    monkeypatch.setattr(stark_trader, "get_klines", lambda *args: rows)
+    monkeypatch.setattr(stark_trader, "get_cached_crypto_price", lambda symbol: 100.0)
+    monkeypatch.setattr(stark_trader, "compute_indicators", capture)
+    monkeypatch.setattr(
+        stark_trader, "evaluate_technical_signal",
+        lambda indicators: {"signal": "HOLD", "confidence": 50, "reason": "test"},
+    )
+
+    response = web_server.app.test_client().get("/api/scanner")
+    assert response.status_code == 200
+    assert seen
+    assert all(lengths == (29, 29) for lengths in seen)
+
+
+def test_trader_reset_clears_daily_entry_pause():
+    stark_trader.state["entries_paused"] = True
+    stark_trader.state["running"] = True
+    response = web_server.app.test_client().post("/api/trader/reset")
+
+    assert response.status_code == 200
+    assert stark_trader.state["entries_paused"] is False
+    assert stark_trader.state["running"] is False
+    assert stark_trader.state["balance"] == stark_trader.INITIAL_BALANCE
+    assert stark_trader.state["positions"] == {}
