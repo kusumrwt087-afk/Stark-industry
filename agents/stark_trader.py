@@ -548,9 +548,32 @@ def _closed_klines(rows, now_ms=None):
     return closed
 
 
+def _valid_ohlcv_rows(rows):
+    """Check OHLCV shape, finiteness, positive prices, and candle consistency."""
+    if not isinstance(rows, (list, tuple)) or not rows:
+        return False
+    for row in rows:
+        if not isinstance(row, (list, tuple)) or len(row) < 6:
+            return False
+        try:
+            opened, high, low, close, volume = (
+                float(row[1]), float(row[2]), float(row[3]),
+                float(row[4]), float(row[5]),
+            )
+        except (TypeError, ValueError, OverflowError):
+            return False
+        if not all(math.isfinite(value) for value in (opened, high, low, close, volume)):
+            return False
+        if min(opened, high, low, close) <= 0 or volume < 0:
+            return False
+        if high < max(opened, close, low) or low > min(opened, close, high):
+            return False
+    return True
+
+
 def _timeframe_trend(rows, period=20):
     """Return a conservative EMA trend label, or UNKNOWN when history is insufficient."""
-    if not rows or len(rows) < period:
+    if not rows or len(rows) < period or not _valid_ohlcv_rows(rows):
         return "UNKNOWN"
     try:
         closes = [float(row[4]) for row in rows]
@@ -658,6 +681,8 @@ def compute_indicators(k1m, k15m, k5m=None, k1h=None):
         raise ValueError("Kline data must be a sequence of candles")
     if len(k1m) < 21 or len(k15m) < 20:
         raise ValueError("At least 21 one-minute and 20 fifteen-minute candles are required")
+    if not _valid_ohlcv_rows(k1m) or not _valid_ohlcv_rows(k15m):
+        raise ValueError("Kline OHLCV data must be finite, positive, and internally consistent")
 
     try:
         c1m = [float(k[4]) for k in k1m]
@@ -665,12 +690,6 @@ def compute_indicators(k1m, k15m, k5m=None, k1h=None):
         c15m = [float(k[4]) for k in k15m]
     except (IndexError, TypeError, ValueError, OverflowError) as exc:
         raise ValueError("Kline data contains invalid OHLCV values") from exc
-
-    if (
-        not all(math.isfinite(value) and value > 0 for value in c1m + c15m)
-        or not all(math.isfinite(value) and value >= 0 for value in v1m)
-    ):
-        raise ValueError("Kline prices and volumes must be finite and valid")
 
     price = c1m[-1]
     rsi = calculate_rsi(c1m)
