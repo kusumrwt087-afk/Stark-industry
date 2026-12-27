@@ -1099,7 +1099,11 @@
       ["leverage", "Leverage"], ["margin", "Virtual Margin"],
       ["result", "Result"], ["reason", "Exit Reason"]
     ];
-    const quote = (value) => `"${String(value ?? "").replace(/"/g, '""')}"`;
+    const quote = (value) => {
+      const raw = String(value ?? "");
+      const safe = typeof value === "string" && /^[\\s]*[=+@-]/.test(raw) ? `'${raw}` : raw;
+      return `"${safe.replace(/"/g, '""')}"`;
+    };
     const rows = [columns.map(([, label]) => quote(label)).join(",")];
     state.trades.forEach((trade) => rows.push(columns.map(([key]) => quote(trade[key])).join(",")));
     const blob = new Blob(["\uFEFF" + rows.join("\r\n")], { type: "text/csv;charset=utf-8" });
