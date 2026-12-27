@@ -131,3 +131,52 @@ def test_csv_reader_loads_timestamp_strings(tmp_path):
         signal_provider=lambda *_: {"signal": "HOLD"},
     )
     assert result["candles_used"] == 2
+
+
+
+def test_gap_through_stop_uses_realistic_candle_open_fill():
+    rows = [
+        candle(0, 100, 100, 100, 100),
+        candle(1, 100, 100, 100, 100),
+        candle(2, 98, 99, 97, 98),
+        candle(3, 98, 98, 98, 98),
+    ]
+    result = run_backtest(
+        rows, initial_balance=1000, leverage=1, max_open_positions=1,
+        take_profit_pct=10, stop_loss_pct=0.5, trailing_activation_pct=10,
+        fee_rate=0, slippage_bps=0, min_history=1, signal_provider=buy_on_first_bar,
+    )
+    assert result["trades"][0]["exit_tag"] == "SL"
+    assert result["trades"][0]["exit_price"] == pytest.approx(98)
+
+
+def test_gap_through_take_profit_uses_better_open_fill():
+    rows = [
+        candle(0, 100, 100, 100, 100),
+        candle(1, 100, 100, 100, 100),
+        candle(2, 102, 103, 101.5, 102),
+        candle(3, 102, 102, 102, 102),
+    ]
+    result = run_backtest(
+        rows, initial_balance=1000, leverage=1, max_open_positions=1,
+        take_profit_pct=0.5, stop_loss_pct=10, trailing_activation_pct=10,
+        fee_rate=0, slippage_bps=0, min_history=1, signal_provider=buy_on_first_bar,
+    )
+    assert result["trades"][0]["exit_tag"] == "TP"
+    assert result["trades"][0]["exit_price"] == pytest.approx(102)
+
+
+def test_max_drawdown_includes_unrealized_intratrade_equity():
+    rows = [
+        candle(0, 100, 100, 100, 100),
+        candle(1, 100, 100, 100, 100),
+        candle(2, 100, 101, 89, 90),
+        candle(3, 90, 100, 90, 100),
+    ]
+    result = run_backtest(
+        rows, initial_balance=1000, leverage=1, max_open_positions=1,
+        take_profit_pct=20, stop_loss_pct=20, trailing_activation_pct=50,
+        fee_rate=0, slippage_bps=0, min_history=1, signal_provider=buy_on_first_bar,
+    )
+    assert result["final_balance"] == pytest.approx(1000)
+    assert result["metrics"]["max_drawdown_pct"] == pytest.approx(11)
