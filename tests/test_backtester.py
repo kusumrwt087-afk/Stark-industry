@@ -214,7 +214,7 @@ def test_backtester_canonicalizes_symbol_and_rejects_punctuation():
 def test_new_trailing_peak_only_activates_on_the_following_candle():
     rows = [
         candle(0, 100, 100, 100, 100),
-        candle(1, 100, 100.6, 100.2, 100.5),
+        candle(1, 100, 100.6, 100.0, 100.5),
         candle(2, 100.5, 100.5, 100.2, 100.3),
         candle(3, 100.3, 100.3, 100.3, 100.3),
     ]
