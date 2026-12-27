@@ -539,12 +539,21 @@ def _calculate_adx_atr(rows, period=14):
     if not rows or len(rows) < (period * 2 + 1):
         return None, None
     try:
+        opens = [float(row[1]) for row in rows]
         highs = [float(row[2]) for row in rows]
         lows = [float(row[3]) for row in rows]
         closes = [float(row[4]) for row in rows]
     except (IndexError, TypeError, ValueError, OverflowError):
         return None, None
-    if not all(math.isfinite(value) and value > 0 for value in highs + lows + closes):
+    if not all(
+        math.isfinite(value) and value > 0
+        for value in opens + highs + lows + closes
+    ):
+        return None, None
+    if any(
+        high < max(opened, close, low) or low > min(opened, close, high)
+        for opened, high, low, close in zip(opens, highs, lows, closes)
+    ):
         return None, None
 
     true_ranges, plus_dm, minus_dm = [], [], []
@@ -648,6 +657,9 @@ def compute_indicators(k1m, k15m, k5m=None, k1h=None):
     lookback = min(5, len(c1m))
     base = c1m[-lookback]
     momentum_pct = ((c1m[-1] - base) / base) * 100.0 if base > 0 else 0.0
+    adx_15m, atr_pct_15m = _calculate_adx_atr(k15m)
+    trend_5m = _timeframe_trend(k5m)
+    trend_1h = _timeframe_trend(k1h)
 
     return {
         "price": price,
@@ -658,17 +670,13 @@ def compute_indicators(k1m, k15m, k5m=None, k1h=None):
         "prev_ema20": prev_ema20,
         "ema20_15m": ema20_15m,
         "trend": trend,
-        "trend_5m": _timeframe_trend(k5m),
+        "trend_5m": trend_5m,
         "trend_15m": trend,
-        "trend_1h": _timeframe_trend(k1h),
-        "mtf_alignment": _mtf_alignment(
-            _timeframe_trend(k5m), trend, _timeframe_trend(k1h)
-        ),
-        "adx_15m": _calculate_adx_atr(k15m)[0],
-        "atr_pct_15m": _calculate_adx_atr(k15m)[1],
-        "market_regime": _market_regime(
-            _calculate_adx_atr(k15m)[0], trend, _timeframe_trend(k1h)
-        ),
+        "trend_1h": trend_1h,
+        "mtf_alignment": _mtf_alignment(trend_5m, trend, trend_1h),
+        "adx_15m": adx_15m,
+        "atr_pct_15m": atr_pct_15m,
+        "market_regime": _market_regime(adx_15m, trend, trend_1h),
         "vol_ratio": vol_ratio,
         "momentum_pct": momentum_pct,
         "last_5_closes": [round(x, 2) for x in c1m[-5:]],
