@@ -150,3 +150,13 @@ def test_start_rejects_malformed_symbol_without_network(monkeypatch):
         lambda symbol: pytest.fail("network must not be called"),
     )
     assert "Invalid symbol" in stark_trader.start("BTC/USDT")
+
+
+
+def test_rsi_returns_neutral_for_flat_price_series():
+    assert stark_trader.calculate_rsi([100.0] * 20, period=14) == 50.0
+
+
+def test_rsi_keeps_extreme_values_for_strictly_directional_series():
+    assert stark_trader.calculate_rsi(list(range(1, 21)), period=14) == 100.0
+    assert stark_trader.calculate_rsi(list(range(20, 0, -1)), period=14) == 0.0
