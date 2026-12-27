@@ -160,3 +160,21 @@ def test_rsi_returns_neutral_for_flat_price_series():
 def test_rsi_keeps_extreme_values_for_strictly_directional_series():
     assert stark_trader.calculate_rsi(list(range(1, 21)), period=14) == 100.0
     assert stark_trader.calculate_rsi(list(range(20, 0, -1)), period=14) == 0.0
+
+
+
+def test_compute_indicators_rejects_inconsistent_ohlc_ranges():
+    one_minute = _rows(21)
+    one_minute[-1][2] = "1"
+    with pytest.raises(ValueError, match="internally consistent"):
+        stark_trader.compute_indicators(one_minute, _rows(20))
+
+
+def test_optional_timeframe_with_invalid_ohlcv_is_marked_unknown():
+    invalid_5m = _rows(30)
+    invalid_5m[-1][3] = "nan"
+    result = stark_trader.compute_indicators(
+        _rows(30), _rows(30), k5m=invalid_5m, k1h=_rows(30)
+    )
+    assert result["trend_5m"] == "UNKNOWN"
+    assert result["mtf_alignment"] == "INCOMPLETE"
