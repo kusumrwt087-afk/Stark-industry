@@ -108,11 +108,18 @@ def run_walk_forward(
             signal_provider=signal_provider,
             **options,
         )
+        last_test_candle = bars[test_end - 1]
+        test_end_time = last_test_candle["close_time"]
+        if test_end_time is None:
+            # CSV inputs may omit close_time; the CLI and backtester treat
+            # these as one-minute candles and use the minute's final millisecond.
+            test_end_time = last_test_candle["open_time"] + 60_000 - 1
+
         folds.append({
             "fold": fold_number,
             "warmup_start_time": bars[0]["open_time"],
             "test_start_time": bars[test_start]["open_time"],
-            "test_end_time": bars[test_end - 1]["close_time"],
+            "test_end_time": test_end_time,
             "warmup_candles": test_start,
             "test_candles": test_end - test_start,
             "metrics": result["metrics"],
