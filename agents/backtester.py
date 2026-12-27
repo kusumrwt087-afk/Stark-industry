@@ -38,17 +38,25 @@ def _normalize_candle(row):
     else:
         raise ValueError("Each candle must be a Binance kline array or OHLCV mapping")
 
-    if isinstance(open_time, bool) or not isinstance(open_time, (int, float)):
+    if isinstance(open_time, bool):
         raise ValueError("candle open_time must be a millisecond timestamp")
-    if not math.isfinite(float(open_time)) or int(open_time) != open_time:
+    try:
+        open_number = float(open_time)
+    except (TypeError, ValueError, OverflowError):
+        raise ValueError("candle open_time must be a millisecond timestamp")
+    if not math.isfinite(open_number) or int(open_number) != open_number:
         raise ValueError("candle open_time must be a finite integer timestamp")
-    open_time = int(open_time)
+    open_time = int(open_number)
     if close_time is not None:
-        if isinstance(close_time, bool) or not isinstance(close_time, (int, float)):
+        if isinstance(close_time, bool):
             raise ValueError("candle close_time must be a millisecond timestamp")
-        if not math.isfinite(float(close_time)) or int(close_time) != close_time:
+        try:
+            close_number = float(close_time)
+        except (TypeError, ValueError, OverflowError):
+            raise ValueError("candle close_time must be a millisecond timestamp")
+        if not math.isfinite(close_number) or int(close_number) != close_number:
             raise ValueError("candle close_time must be a finite integer timestamp")
-        close_time = int(close_time)
+        close_time = int(close_number)
 
     opened, high, low, close, volume = [
         _finite_number(value, name)
