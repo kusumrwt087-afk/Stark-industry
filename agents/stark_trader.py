@@ -20,6 +20,10 @@ TRAILING_ACTIVATE_PCT = 0.4
 TRAILING_DROP_RATIO = 0.5
 ANALYSIS_INTERVAL_SEC = 60
 POLL_INTERVAL_SEC = 15
+# Open positions are re-checked on this cadence by a dedicated monitor thread,
+# independent of entry scanning and of whether new entries are paused.
+POSITION_POLL_INTERVAL_SEC = 5
+PRICE_FAIL_LOG_INTERVAL_SEC = 60
 AI_CONFIDENCE_THRESHOLD = 75
 TECH_CONFIDENCE_THRESHOLD = 75
 DEFAULT_SETTINGS = {
@@ -55,6 +59,9 @@ state = {
 _lock = threading.Lock()
 _stop_event = threading.Event()
 _thread = None
+_monitor_thread = None
+_monitor_stop_event = threading.Event()
+_last_price_fail_log = {}
 _loaded_db_path = None
 _events = deque(maxlen=50)
 _pending_alerts = deque(maxlen=50)
@@ -380,10 +387,12 @@ def _sync_legacy_position_state_locked():
         state.update({
             "position": None, "entry_price": 0.0, "peak_pnl_pct": 0.0,
             "entry_reason": "", "entry_strategy": "", "opened_at": "",
-            "leverage": 0, "margin": 0.0,
+            "leverage": 0, "margin": 0.0, "position_symbol": "",
         })
         return
-    state["symbol"] = active["symbol"]
+    # Mirror the first trade in the legacy fields without replacing the coin the
+    # user chose to trade; that coin lives in state["symbol"].
+    state["position_symbol"] = active["symbol"]
     state["position"] = active["position"]
     state["entry_price"] = active["entry_price"]
     state["peak_pnl_pct"] = active["peak_pnl_pct"]
@@ -392,6 +401,17 @@ def _sync_legacy_position_state_locked():
     state["opened_at"] = active["opened_at"]
     state["leverage"] = active["leverage"]
     state["margin"] = active["margin"]
+
+
+def _legacy_position_symbol_locked():
+    """Symbol the legacy single-position fields describe (older state used state["symbol"])."""
+    return state.get("position_symbol") or state["symbol"]
+
+
+def _liquidation_move_pct(leverage):
+    """Adverse price move (in %) that wipes out 100% of an isolated position's margin."""
+    leverage = max(1, int(leverage or 1))
+    return 100.0 / leverage
 
 
 def _ensure_state_loaded():
@@ -435,15 +455,16 @@ def get_recent_trades(limit=5):
         conn.close()
 
 
-def get_crypto_price(symbol):
+def get_crypto_price(symbol, retries=3, timeout=5):
     url = f"https://api.binance.com/api/v3/ticker/price?symbol={symbol.upper()}"
-    for _ in range(3):
+    for attempt in range(max(1, int(retries))):
         try:
             req = urllib.request.Request(url, headers={'User-Agent': 'Mozilla/5.0'})
-            with urllib.request.urlopen(req, timeout=5) as resp:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
                 return float(json.loads(resp.read().decode())['price'])
         except Exception:
-            time.sleep(1)
+            if attempt < retries - 1:
+                time.sleep(1)
     return None
 
 
@@ -645,7 +666,7 @@ Only BUY or SELL if confidence >= {AI_CONFIDENCE_THRESHOLD}. Otherwise HOLD."""
 def _manage_open_position(symbol, price):
     with _lock:
         active = state["positions"].get(symbol)
-        if active is None and state["position"] and state["symbol"] == symbol:
+        if active is None and state["position"] and _legacy_position_symbol_locked() == symbol:
             active = {
                 "symbol": symbol,
                 "position": state["position"],
@@ -669,6 +690,13 @@ def _manage_open_position(symbol, price):
         return
 
     pnl = calc_unrealized_pnl(position, entry_price, price)
+    leverage = int(active.get("leverage") or 1)
+    margin = float(active.get("margin") or 0.0)
+    with _lock:
+        current = state["positions"].get(symbol)
+        if current is not None and current["opened_at"] == entry_timestamp:
+            current["last_price"] = float(price)
+            current["unrealized_usd"] = margin * (pnl / 100.0) * leverage
     if pnl > peak_pnl_pct:
         with _lock:
             current = state["positions"].get(symbol)
@@ -686,12 +714,20 @@ def _manage_open_position(symbol, price):
     tp_pct = settings["tp_pct"]
     sl_pct = -settings["sl_pct"]
     trail_pct = settings["trail_pct"]
+    hit_liq = pnl <= -_liquidation_move_pct(leverage)
     hit_tp = pnl >= tp_pct
     hit_sl = pnl <= sl_pct
     hit_trail = peak_pnl_pct >= trail_pct and pnl <= (peak_pnl_pct * TRAILING_DROP_RATIO)
 
-    if hit_tp or hit_sl or hit_trail:
-        exit_tag = "TP" if hit_tp else ("SL" if hit_sl else "TRAIL")
+    if hit_liq or hit_tp or hit_sl or hit_trail:
+        if hit_liq:
+            exit_tag = "LIQ"
+        elif hit_sl:
+            exit_tag = "SL"
+        elif hit_tp:
+            exit_tag = "TP"
+        else:
+            exit_tag = "TRAIL"
         _close_open_position(
             symbol,
             price,
@@ -714,7 +750,7 @@ def _close_open_position(
 
     with _lock:
         active = state["positions"].get(symbol)
-        if active is None and state["position"] and state["symbol"] == symbol:
+        if active is None and state["position"] and _legacy_position_symbol_locked() == symbol:
             active = {
                 "symbol": symbol,
                 "position": state["position"],
@@ -744,15 +780,17 @@ def _close_open_position(
         margin = float(active["margin"])
         leverage = int(active["leverage"])
         pnl = calc_unrealized_pnl(position, entry_price, price)
-        pnl_usd = margin * (pnl / 100.0) * leverage
+        # Isolated margin: a single trade can never lose more than its margin.
+        pnl_usd = max(-margin, margin * (pnl / 100.0) * leverage)
+        roi_pct = (pnl_usd / margin * 100.0) if margin > 0 else pnl * leverage
         result = "PROFIT" if pnl_usd > 0 else "LOSS"
-        new_balance = state["balance"] + pnl_usd
+        new_balance = max(0.0, state["balance"] + pnl_usd)
         _record_closed_trade(
             symbol,
             position,
             price,
             result,
-            pnl * leverage,
+            roi_pct,
             pnl_usd,
             margin,
             leverage,
@@ -764,13 +802,15 @@ def _close_open_position(
         state["balance"] = new_balance
         del state["positions"][symbol]
         _sync_legacy_position_state_locked()
-        state["last_decision"] = f"CLOSE_{position} {symbol} ({exit_tag}, {pnl * leverage:+.2f}%)"
+        state["last_decision"] = (
+            f"CLOSE_{position} {symbol} ({exit_tag}, price {pnl:+.2f}% = {roi_pct:+.2f}% on margin)"
+        )
         state["last_check_time"] = _now_str()
 
     emoji = "✅" if pnl > 0 else "❌"
     _log_event(
         f"{emoji} CLOSED {position} {symbol} @ ${price:.2f} ({exit_tag}) | "
-        f"{result}: {pnl * leverage:+.2f}% on margin ${margin:.2f} @ {leverage}x "
+        f"{result}: price move {pnl:+.2f}% x {leverage}x = {roi_pct:+.2f}% on margin ${margin:.2f} "
         f"(${pnl_usd:+.2f}) | Balance: ${new_balance:.2f}",
         alert=True,
     )
@@ -780,9 +820,11 @@ def _close_open_position(
         "price": price,
         "pnl_pct": pnl,
         "pnl_usd": pnl_usd,
+        "roi_pct": roi_pct,
         "margin": margin,
         "leverage": leverage,
         "balance": new_balance,
+        "exit_tag": exit_tag,
     }
 
 
@@ -852,13 +894,19 @@ def _check_entry_signal(symbol, price, now_ts):
             "WHERE date(timestamp) = date('now', 'localtime')",
             (INITIAL_BALANCE,),
         ).fetchone()
-        daily_pnl_pct = (float(row[0] or 0.0) / INITIAL_BALANCE) * 100.0
+        realized_usd = float(row[0] or 0.0)
     finally:
         conn.close()
+    with _lock:
+        unrealized_usd = sum(
+            float(active.get("unrealized_usd") or 0.0) for active in state["positions"].values()
+        )
+    daily_pnl_pct = ((realized_usd + unrealized_usd) / INITIAL_BALANCE) * 100.0
     if daily_pnl_pct <= -settings["max_daily_loss_pct"]:
         message = (
             f"Daily loss limit reached ({daily_pnl_pct:.2f}% / "
-            f"-{settings['max_daily_loss_pct']:.2f}%); new entries blocked."
+            f"-{settings['max_daily_loss_pct']:.2f}%, including open trades); new entries "
+            "paused. Open trades stay protected by stop loss / take profit."
         )
         with _lock:
             state["running"] = False
@@ -927,42 +975,79 @@ def _check_entry_signal(symbol, price, now_ts):
         _log_event(f"{symbol} [{source}] -> {sig} (conf {conf:.0f}%) | {reason}", alert=False)
 
 
+def _log_price_failure(symbol):
+    now = time.monotonic()
+    last = _last_price_fail_log.get(symbol, 0.0)
+    if now - last >= PRICE_FAIL_LOG_INTERVAL_SEC:
+        _last_price_fail_log[symbol] = now
+        _log_event(f"Price fetch failed for {symbol}; open trade will be re-checked shortly.")
+
+
+def _protect_open_positions():
+    """Check stop loss / take profit / trailing / liquidation for every open trade.
+
+    Runs whether or not new entries are paused, and an error on one symbol never
+    prevents the others from being checked.
+    """
+    _ensure_state_loaded()
+    with _lock:
+        symbols = list(state["positions"])
+    checked = 0
+    for symbol in symbols:
+        try:
+            price = get_crypto_price(symbol, retries=2, timeout=4)
+            if not price:
+                _log_price_failure(symbol)
+                continue
+            with _lock:
+                if symbol == state["symbol"]:
+                    state["last_price"] = price
+            _manage_open_position(symbol, price)
+            checked += 1
+        except Exception as exc:
+            _log_event(f"Position check error for {symbol}: {exc}")
+    return checked
+
+
 def _run_tick(now_ts=None):
     if now_ts is None:
         now_ts = time.time()
     _ensure_state_loaded()
+
+    # 1) Protect open trades first, even while paused, before any slow scanning.
+    _protect_open_positions()
+
     with _lock:
         running = state["running"]
         primary_symbol = state["symbol"]
-        active_symbols = list(state["positions"])
-
     if not running:
         return False
 
+    # 2) Look for new entries; one failing symbol must not abort the rest.
     settings = get_settings()
     scanner_symbols = [
         item.strip().upper() for item in settings["scanner_symbols"].split(",") if item.strip()
     ]
-    symbols = list(dict.fromkeys([primary_symbol, *scanner_symbols, *active_symbols]))
+    symbols = list(dict.fromkeys([primary_symbol, *scanner_symbols]))
     for symbol in symbols:
         with _lock:
             if not state["running"]:
                 break
-            if symbol not in state["positions"] and len(state["positions"]) >= settings["max_open_positions"]:
+            if symbol in state["positions"]:
                 continue
-        price = get_crypto_price(symbol)
-        if not price:
-            _log_event(f"Price fetch failed for {symbol}; will retry.")
-            continue
-        with _lock:
-            if symbol == state["symbol"]:
-                state["last_price"] = price
-        with _lock:
-            has_position = symbol in state["positions"]
-        if has_position:
-            _manage_open_position(symbol, price)
-        else:
+            if len(state["positions"]) >= settings["max_open_positions"]:
+                break
+        try:
+            price = get_crypto_price(symbol)
+            if not price:
+                _log_event(f"Price fetch failed for {symbol}; will retry.")
+                continue
+            with _lock:
+                if symbol == state["symbol"]:
+                    state["last_price"] = price
             _check_entry_signal(symbol, price, now_ts)
+        except Exception as exc:
+            _log_event(f"Entry scan error for {symbol}: {exc}")
     return True
 
 
@@ -979,6 +1064,24 @@ def _trading_loop():
             _log_event(f"Trader loop error: {exc}")
         interval = min(POLL_INTERVAL_SEC, get_settings()["check_interval_sec"])
         _stop_event.wait(max(1.0, interval))
+
+
+def _position_monitor_loop():
+    while not _monitor_stop_event.is_set():
+        try:
+            _protect_open_positions()
+        except Exception as exc:
+            _log_event(f"Position monitor error: {exc}")
+        _monitor_stop_event.wait(POSITION_POLL_INTERVAL_SEC)
+
+
+def ensure_position_monitor():
+    """Start the background stop-loss monitor once (safe to call repeatedly)."""
+    global _monitor_thread
+    if _monitor_thread is None or not _monitor_thread.is_alive():
+        _monitor_stop_event.clear()
+        _monitor_thread = threading.Thread(target=_position_monitor_loop, daemon=True)
+        _monitor_thread.start()
 
 
 def start(symbol="BTCUSDT"):
@@ -1001,6 +1104,7 @@ def start(symbol="BTCUSDT"):
     if _thread is None or not _thread.is_alive():
         _thread = threading.Thread(target=_trading_loop, daemon=True)
         _thread.start()
+    ensure_position_monitor()
     _log_event(
         f"Started on {sym} @ ${price:.2f} "
         f"(TP +{settings['tp_pct']:.2f}% / SL -{settings['sl_pct']:.2f}%)",
@@ -1017,8 +1121,17 @@ def start(symbol="BTCUSDT"):
 def stop():
     with _lock:
         state["running"] = False
-    _log_event("Stark Trader paused.", alert=False)
-    return "Stark Trader paused."
+        has_positions = bool(state["positions"])
+    if has_positions:
+        ensure_position_monitor()
+        message = (
+            "Stark Trader paused: no new entries. Open trades are still protected "
+            "by stop loss / take profit."
+        )
+    else:
+        message = "Stark Trader paused."
+    _log_event(message, alert=False)
+    return message
 
 
 def status(fetch_live=True):

@@ -860,7 +860,28 @@
     $("scannerSymbolsInput").value = settings.scanner_symbols;
     $("leverageInput").value = String(settings.leverage);
     $("maxOpenPositionsInput").value = String(settings.max_open_positions);
+    updateStopLossHint();
   }
+
+  // The stop loss is a price move; with leverage the loss on margin is larger.
+  function updateStopLossHint() {
+    const hint = $("slMarginHint");
+    if (!hint) return;
+    const sl = Number($("slPctInput").value) || 0;
+    const lev = Number($("leverageInput").value) || 1;
+    const onMargin = sl * lev;
+    hint.textContent = onMargin >= 100
+      ? `Too wide: would liquidate at ${lev}x (keep below ${(100 / lev).toFixed(2)}%)`
+      : `= -${onMargin.toFixed(2)}% of margin at ${lev}x`;
+    hint.style.color = onMargin >= 100 ? "var(--rose)" : "";
+  }
+  ["slPctInput", "leverageInput"].forEach((id) => {
+    const el = $(id);
+    if (el) {
+      el.addEventListener("input", updateStopLossHint);
+      el.addEventListener("change", updateStopLossHint);
+    }
+  });
 
   async function loadSettings() {
     try {
