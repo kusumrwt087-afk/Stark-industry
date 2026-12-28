@@ -278,6 +278,11 @@ def _build_open_position_payload(snap, current_price=None):
         "sl_pct": sl_pct,
         "tp_price": round(tp_price, 6),
         "sl_price": round(sl_price, 6),
+        "sl_on_margin_pct": round(sl_pct * leverage, 2),
+        "tp_on_margin_pct": round(tp_pct * leverage, 2),
+        "liquidation_price": round(
+            ep * (1.0 - 1.0 / leverage) if pos == "LONG" else ep * (1.0 + 1.0 / leverage), 6
+        ) if leverage > 0 else None,
         "progress_pct": progress_pct,
         "entry_marker_pct": entry_marker_pct,
         "trail_marker_pct": trail_marker_pct,
@@ -301,7 +306,7 @@ def _get_trader_snapshot():
             "entry_reason": stark_trader.state["entry_reason"],
             "entry_strategy": stark_trader.state["entry_strategy"],
             "opened_at": stark_trader.state["opened_at"],
-            "last_price": float(positions[0]["entry_price"]) if "positions" in locals() and positions else 0.0,
+            "last_price": float(stark_trader.state["last_price"] or 0.0),
             "strategy_mode": stark_trader.state["strategy_mode"],
             "last_decision": stark_trader.state["last_decision"],
             "last_check_time": stark_trader.state["last_check_time"],
@@ -316,7 +321,9 @@ def _get_trader_snapshot():
                     "opened_at": position["opened_at"],
                     "leverage": int(position["leverage"]),
                     "margin": float(position["margin"]),
-                    "last_price": float(stark_trader.state["last_price"]),
+                    "last_price": float(
+                        position.get("last_price") or position["entry_price"]
+                    ),
                 }
                 for position in stark_trader.state["positions"].values()
             ],
@@ -843,6 +850,17 @@ def api_settings_post():
         settings[key] = (
             int(numeric) if key in ("check_interval_sec", "max_open_positions") else numeric
         )
+    sl_on_margin = float(settings["sl_pct"]) * int(settings["leverage"])
+    if sl_on_margin >= 100.0:
+        max_sl = 100.0 / int(settings["leverage"])
+        return jsonify({
+            "ok": False,
+            "error": (
+                f"Stop loss {float(settings['sl_pct']):.2f}% at {int(settings['leverage'])}x would lose "
+                f"{sl_on_margin:.0f}% of margin and liquidate first. Keep the stop loss below "
+                f"{max_sl:.2f}% at this leverage."
+            ),
+        }), 400
     stark_trader.save_settings(settings)
     with _market_cache_lock:
         _market_cache.pop("scanner", None)
@@ -1018,6 +1036,8 @@ def api_keys_test():
 def main():
     stark_trader.init_db()
     stark_trader._ensure_state_loaded()
+    # Keep protecting any open trades from a previous run, even before Start is pressed.
+    stark_trader.ensure_position_monitor()
     host = os.environ.get("HOST", "0.0.0.0")
     port = int(os.environ.get("PORT", "5000"))
     print("==========================================")
